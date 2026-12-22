@@ -18,7 +18,7 @@ A Chrome extension (Manifest V3) with a React side panel. The user types a web t
 - `extension/`: TypeScript, React (side panel), `esbuild`, `tsc --noEmit`, Manifest V3, `node:test` (pure logic) — **no Vite, no Vitest**
 - `backend/`: Python 3.12+, `uv`, FastAPI, Pydantic v2, `psycopg` v3, Postgres + `schema.sql`, `pytest`
 - `evals/`: `@playwright/test` against 10 local HTML fixtures (`http://localhost:5173`)
-- LLM: swappable `LLMProvider` interface with rate-limit fallback chain (`LLM_FALLBACKS`); default **`openrouter`** (`nvidia/nemotron-3.5-super-vl:free` via `OPENROUTER_API_KEY`), with OpenRouter fallbacks (`z-ai/glm-5.3:free`, `recursive/flint-v1.1:free`), **`groq`** (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b` via `GROQ_API_KEY`), **`gemini`** (`gemini-3.8-flash` via `GEMINI_API_KEY`), and `fake` for routine tests (verify live model IDs/slugs and quotas when coding)
+- LLM: swappable `LLMProvider` interface with rate-limit fallback chain (`LLM_FALLBACKS`); default **`openrouter`** (`nvidia/nemotron-3.5-super-vl:free` via `OPENROUTER_API_KEY`), with OpenRouter fallbacks (`z-ai/glm-5.3:free`, `recursive/flint-v1.1:free`), **`groq`** (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b` via `GROQ_API_KEY`), **`gemini`** (`gemini-4-hydrogen`, `gemini-helium`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` via `GEMINI_API_KEY` and `google-genai >= 3.8.0`), and `fake` for routine tests (never use deprecated `gemini-2.5-*`)
 - Vector DB: **none in v1** (Qdrant only if v2+ ever adds RAG/walkthrough memory; never LanceDB)
 
 ## How to work

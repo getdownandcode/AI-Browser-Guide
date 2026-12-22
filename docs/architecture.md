@@ -96,10 +96,10 @@ FastAPI on `127.0.0.1:8000`, no login. Fix extension ID with manifest `"key"` (k
 `decide(goal, page, history, user_reply, profile_keys) -> (action, usage)` (with `usage.model_used`)
 - `LLM_PROVIDER`: `openrouter` (default) | `groq` | `gemini` | `fake`
 - `LLM_MODEL`: default `nvidia/nemotron-3.5-super-vl:free` (strict `json_schema`, multimodal-ready)
-- `LLM_FALLBACKS`: `openrouter:z-ai/glm-5.3:free,openrouter:recursive/flint-v1.1:free,groq:openai/gpt-oss-120b,groq:qwen/qwen3.8-27b,gemini:gemini-3.8-flash`
+- `LLM_FALLBACKS`: `openrouter:z-ai/glm-5.3:free,openrouter:recursive/flint-v1.1:free,groq:openai/gpt-oss-120b,groq:qwen/qwen3.8-27b,gemini:gemini-4-hydrogen,gemini:gemini-helium,gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite`
   - **OpenRouter (`OPENROUTER_API_KEY`, `https://openrouter.ai/api/v1`):** pass `require_parameters: true` when using strict `json_schema`. All `:free` models share **20 RPM** and **50 RPD** (<\$10 lifetime credits) or **1,000 RPD** (≥\$10). Verify exact `z-ai/glm-5.3:free` vs `glm-5.3-flash:free` slug on OpenRouter.
   - **Groq (`GROQ_API_KEY`):** free tier **8K TPM per model / 10 RPM / 100 RPD**. `openai/gpt-oss-120b` supports strict `json_schema`; `qwen/qwen3.8-27b` uses `json_object` + prompt schema reminder + Pydantic retry (same as `recursive/flint-v1.1:free`).
-  - **Gemini (`GEMINI_API_KEY`):** free tier tight (~5 RPM for `3.8`, ~15 RPM for `3.5`/lite); verify live model ID & quota when coding.
+  - **Gemini (`GEMINI_API_KEY`, `google-genai >= 3.8.0` Interactions API, `store=False`):** fallback chain `gemini-4-hydrogen` → `gemini-helium` (default thinking `high`; set `minimal`/`low` for faster steps) → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` (replaces deprecated `gemini-2.5-flash-lite`). Verify live AI Studio quotas when coding.
 - **Privacy (all free tiers):** OpenRouter `:free`, Groq free, and Gemini free may log prompts or train models — **use fake profile data and no real logged-in pages** during dev/evals.
 
 ## `backend/.env.example`
@@ -107,7 +107,7 @@ FastAPI on `127.0.0.1:8000`, no login. Fix extension ID with manifest `"key"` (k
 DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/ai_browser_guide
 LLM_PROVIDER=openrouter
 LLM_MODEL=nvidia/nemotron-3.5-super-vl:free
-LLM_FALLBACKS=openrouter:z-ai/glm-5.3:free,openrouter:recursive/flint-v1.1:free,groq:openai/gpt-oss-120b,groq:qwen/qwen3.8-27b,gemini:gemini-3.8-flash
+LLM_FALLBACKS=openrouter:z-ai/glm-5.3:free,openrouter:recursive/flint-v1.1:free,groq:openai/gpt-oss-120b,groq:qwen/qwen3.8-27b,gemini:gemini-4-hydrogen,gemini:gemini-helium,gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite
 OPENROUTER_API_KEY=
 GROQ_API_KEY=
 GEMINI_API_KEY=
