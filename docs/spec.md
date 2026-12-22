@@ -24,7 +24,7 @@ Type a task in the Chrome side panel. A second cursor shows each step (**Guide**
 | Deferred | MCP server | Not in v1 (needs a local WebSocket/polling bridge) |
 
 ## Key choices (locked)
-- **LLM:** Swappable `LLMProvider`; default **`gemini`** (`gemini-3.8-flash` — verify live ID/quota when coding); `groq` optional. Free-tier privacy: fake profile data and no real logged-in pages.
+- **LLM:** Swappable `LLMProvider` with automatic `429`/`503` fallback chain (`LLM_FALLBACKS`): default **`openrouter`** (`nvidia/nemotron-3.5-super-vl:free`), fallbacks `z-ai/glm-5.3:free`, `recursive/flint-v1.1:free`, **`groq`** (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b`), **`gemini`** (`gemini-3.8-flash`), plus `fake` for routine tests. Free-tier privacy: fake profile data and no real logged-in pages.
 - **Extension:** TypeScript + React (side panel) bundled with `esbuild` + type-checked with `tsc --noEmit` (no Vite, no Vitest).
 - **Backend:** Python 3.12+, `uv`, FastAPI, Pydantic v2, `psycopg` v3, Postgres + `schema.sql`.
 - **Vector DB:** None in v1 (Qdrant reserved only if v2+ adds walkthrough/RAG memory).
