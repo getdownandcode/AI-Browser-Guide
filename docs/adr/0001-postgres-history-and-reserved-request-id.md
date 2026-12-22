@@ -1,0 +1,3 @@
+# 1. Postgres owns step history and reserves `request_id` before LLM calls
+
+`storage.session` is ephemeral and the extension already reports execution outcomes via `previous`, so keeping a second full `history` array in the client creates drift. We decided that Postgres `steps` (adding `target_label`, `value_used`, and `user_reply`) is the single source of truth for the last 8 steps passed to `decide(...)`, and `storage.session` holds only a UI display log. We also insert/reserve `request_id` under a unique constraint *before* invoking the LLM so a concurrent retry cannot double-call the provider or double-charge tokens.

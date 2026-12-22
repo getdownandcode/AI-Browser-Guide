@@ -1,0 +1,3 @@
+# 3. `esbuild` + React + `tsc --noEmit` (no Vite/Vitest) and 3 capped test files
+
+The owner wants TypeScript + React for the side panel without Vite or Vitest, and strictly minimal test files refactored over time rather than dozens of micro test files. Because Chrome MV3 content scripts cannot use bare ES module imports and React JSX requires transpilation, we use `esbuild` for bundling paired with `tsc --noEmit` for type checking (since `esbuild` skips type checking). Pure TypeScript logic is tested with Node 24's built-in `node:test`, backend logic with `pytest`, and DOM/React/E2E with `@playwright/test`, hard-capped to 3 living test files (`core.test.ts`, `test_backend.py`, `evals.spec.ts`).

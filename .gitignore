@@ -1,0 +1,28 @@
+# Local-only agent tickets (never pushed to git; back up locally)
+docs/tickets/
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+
+# Dependencies and build outputs
+node_modules/
+extension/node_modules/
+extension/dist/
+evals/node_modules/
+.venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Test and eval outputs
+playwright-report/
+test-results/
+evals/results/
+
+# OS and logs
+.DS_Store
+*.log
