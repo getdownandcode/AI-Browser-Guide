@@ -26,4 +26,4 @@ A Chrome extension (Manifest V3, React + TypeScript + `esbuild`) with a FastAPI 
    ```
    By default Homebrew Postgres uses your macOS username with no password. Either update `DATABASE_URL` in `backend/.env` to `postgresql://<your_user>@127.0.0.1:5432/ai_browser_guide`, or create a matching `postgres` role/password. Check connection with `psql "postgresql://<your_user>@127.0.0.1:5432/ai_browser_guide"` (or `psql "postgresql://postgres:postgres@127.0.0.1:5432/ai_browser_guide"`).
 
-This folder holds specs, ADRs, phase sheets, local tickets, and baseline infra (`backend/.env.example`, `docker-compose.yml`) — no application code yet.
+Extension code lives in `extension/` (build and load steps in `extension/README.md`).
