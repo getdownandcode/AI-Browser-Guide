@@ -45,7 +45,7 @@ Remote: `https://github.com/getdownandcode/AI-Browser-Guide.git`
   2. `backend/tests/test_backend.py` (`pytest` — API, Host/Origin, idempotency, validation, prompt isolation)
   3. `evals/evals.spec.ts` (`@playwright/test` — 10 local fixtures, DOM/React/cursor/E2E)
 - **Never weaken, skip, or delete a safety test without the owner's explicit approval.**
-- Use `FakeLLMProvider` for routine runs; reserve live Gemini calls for milestone/eval runs to protect free-tier quota.
+- Use `FakeLLMProvider` for routine runs; reserve live free-tier calls (OpenRouter / Groq / Gemini) for milestone/eval runs to protect free-tier quota.
 
 ## Never
 - Put API keys in extension code, `.pem` keys in git, or commit `.env`.

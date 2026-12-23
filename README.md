@@ -1,6 +1,6 @@
 # AI Browser Guide
 
-A Chrome extension (Manifest V3, React + TypeScript + `esbuild`) with a FastAPI + Postgres backend and a swappable Gemini/Groq LLM provider. Type a web task in the side panel; a second cursor guides you or does it for you.
+A Chrome extension (Manifest V3, React + TypeScript + `esbuild`) with a FastAPI + Postgres backend and a swappable OpenRouter/Groq/Gemini LLM provider with automatic rate-limit fallback. Type a web task in the side panel; a second cursor guides you or does it for you.
 
 ## Where to start
 1. Read `AGENTS.md` and `docs/spec.md`.
@@ -12,7 +12,7 @@ A Chrome extension (Manifest V3, React + TypeScript + `esbuild`) with a FastAPI 
    ```sh
    cp backend/.env.example backend/.env
    ```
-   Gemini free-tier note: use fake profile data and no real logged-in pages during dev/evals.
+   Free-tier LLM note (OpenRouter `:free`, Groq free, Gemini free): prompts may be logged or used for training — use fake profile data and no real logged-in pages during dev/evals.
 2. Start local Postgres with Docker Compose (bound to `127.0.0.1:5432` to match `DATABASE_URL`):
    ```sh
    docker compose up -d

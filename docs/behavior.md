@@ -24,7 +24,7 @@
 | `running`, `waiting_user` | Pause | `paused` (`pause_reason: user`) |
 | `running` | worker restart | `paused` (`pause_reason: worker_restart`) |
 | `running` | navigated to restricted page | `paused` (`pause_reason: restricted_page`) |
-| `running` | HTTP 429 after `Retry-After` | `paused` (`pause_reason: rate_limited`) |
+| `running` | HTTP 429/503 after `LLM_FALLBACKS` exhausted & `Retry-After` | `paused` (`pause_reason: rate_limited`) |
 | `paused` | Resume (re-read page, new `request_id`) | `running` |
 | any active | Stop | `stopped` |
 | `running` | `done` / `fail` or limits | `done` / `failed` |
