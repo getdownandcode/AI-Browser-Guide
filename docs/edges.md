@@ -15,7 +15,7 @@ A click that changes nothing: `success=true`, `state_changed=false`.
 - Same `request_id` + same `task_id`: return stored response. Same `request_id` + different `task_id`: `409 Conflict`.
 - Calling `/step` on an ended task: `409 Conflict`.
 - Network error or `502`/`503`/`504`: extension retries **once** with the same `request_id` (only if `run_id` is unchanged), then fails with `backend_error`.
-- `429 Too Many Requests`: honor `Retry-After` header; if still rate-limited, set `paused` (`pause_reason: rate_limited`).
+- `429 Too Many Requests` (and upstream `503`): walk `LLM_FALLBACKS` in order (skipping blank-key entries; skip remaining `openrouter:*` entries on account-level OpenRouter `429`). Only when the chain is exhausted, honor the shortest `Retry-After` header; if still rate-limited, set `paused` (`pause_reason: rate_limited`).
 
 ## Loop detection
 `action_key = hash(action, target role+label+tag+input_type+index among identical, value, direction, url)`

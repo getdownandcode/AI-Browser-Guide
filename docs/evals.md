@@ -30,5 +30,5 @@ Playwright loads the unpacked extension (`launchPersistentContext`) and starts t
 
 ## Quota discipline & cost
 - Routine test runs use **`FakeLLMProvider`** (a full live eval run is ~200+ calls).
-- Reserve live **Gemini** eval runs for milestones, using fake profile data only.
+- Reserve live free-tier eval runs (**OpenRouter / Groq / Gemini**) for milestones, using fake profile data only. Record `model_used` so fallback switches never silently mix scores.
 - `cost_usd = input_tokens * LLM_INPUT_USD_PER_MTOK / 1e6 + output_tokens * LLM_OUTPUT_USD_PER_MTOK / 1e6` (`null` if env rates are unset).

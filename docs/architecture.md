@@ -5,7 +5,7 @@ flowchart LR
   P[Side panel - React] <--> W[Service worker]
   W <--> C[Content script]
   W <--> B[FastAPI]
-  B <--> L[LLMProvider - Gemini/Groq/Fake]
+  B <--> L[LLMProvider - OpenRouter/Groq/Gemini/Fake]
   B --> D[(Postgres)]
 ```
 
@@ -13,7 +13,7 @@ flowchart LR
 1. **Page Observer & Safety Core** (extension, pure TS): `observe(doc, profile, stickySensitive) -> {pageState, elementMap, redactions}`. Tested in `extension/tests/core.test.ts`.
 2. **Task Controller** (extension, pure TS reducer): `reduce(state, event) -> {nextState, effects[]}` owning `run_id`, state transitions, loop detection, Confirm binding, and `storage.session` shape. Thin adapters call `chrome.*` and `fetch`. Tested in `extension/tests/core.test.ts`.
 3. **Cursor & DOM Actuator** (extension, thin browser adapter): `(action, elementMap, run_id) -> ActionResult` with stability, occlusion, native setter, and `contenteditable` verification. Tested via `evals/evals.spec.ts`.
-4. **Agent Engine & `LLMProvider`** (backend, Python): thin FastAPI routes call `AgentEngine.step(...)` for Host/Origin checks, `request_id` reservation, Postgres history lookup, `<untrusted_page>` escaping, flat-schema Pydantic validation, retry-once, and logging. Swappable `LLMProvider.decide(...) -> (Action, Usage)` (`FakeLLMProvider`, `GeminiProvider`, `GroqProvider`). Tested in `backend/tests/test_backend.py`.
+4. **Agent Engine & `LLMProvider`** (backend, Python): thin FastAPI routes call `AgentEngine.step(...)` for Host/Origin checks, `request_id` reservation, Postgres history lookup, `<untrusted_page>` escaping, flat-schema Pydantic validation, retry-once, rate-limit fallback routing (`LLM_FALLBACKS`), and logging. Swappable `LLMProvider.decide(...) -> (Action, Usage)` (`FakeLLMProvider`, `OpenRouterProvider`, `GroqProvider`, `GeminiProvider`). Tested in `backend/tests/test_backend.py`.
 
 ## Loop
 read page -> reserve `request_id` & POST step -> load last 8 steps from Postgres -> validate flat action -> safety check -> guide or act -> settle -> repeat
@@ -70,7 +70,7 @@ Keys: `full_name, first_name, last_name, email, phone, city, college, degree, gr
 - **`request_id` reservation:** Insert `steps(task_id, request_id, ...)` under a unique constraint **before** calling the LLM, so a concurrent retry cannot double-call the LLM.
 - Same `request_id` + same `task_id` returns the stored response. Same `request_id` + different `task_id` returns **`409 Conflict`**.
 - Calling `/step` after `/end` returns **`409 Conflict`**. `/end` is idempotent.
-- **`429` handling:** Honor `Retry-After` header; if still rate-limited, pause the task with `pause_reason: "rate_limited"`.
+- **`429` / `503` fallback handling:** Walk `LLM_FALLBACKS` in order (skipping entries whose API key is blank). On an **account-level** OpenRouter `429` (check `X-RateLimit-*`/error body), skip remaining `openrouter:*` entries and jump to `groq`/`gemini`. On upstream provider congestion `429`/`503`, try the next entry (including another OpenRouter model). Only when the entire chain is exhausted, honor the shortest `Retry-After` if present, then pause with `pause_reason: "rate_limited"`. Never fall back on schema/validation errors (use retry-once on the same model → `model_error`).
 - Extension retries `/step` or `/end` **once** with the same `request_id` on network error or `502`/`503`/`504` (only if `run_id` is unchanged), then fails with `backend_error`.
 - `status`: `done | failed | stopped`
 - `failure_reason`: `step_limit | repeated_failure | tab_closed | model_error | backend_error | agent_gave_up | null`
@@ -92,28 +92,34 @@ FastAPI on `127.0.0.1:8000`, no login. Fix extension ID with manifest `"key"` (k
 - `storage.local`: `profile, settings`
 - Stop or Pause: increment `run_id` and abort the fetch (`AbortController`). After every `await`, drop the result if `run_id` changed. Content script checks `run_id` before acting.
 
-## LLM
-`decide(goal, page, history, user_reply, profile_keys) -> (action, usage)`
-- `LLM_PROVIDER`: `gemini` (default) | `groq` | `fake`
-- `LLM_MODEL`: default `gemini-3.8-flash` (verify exact live ID and AI Studio quota when coding)
-- Note: Gemini free-tier prompts may train Google's models — **use fake profile data and no real logged-in pages** during dev/evals. Groq free tier (~8K TPM / 200K TPD) allows roughly ~1 large step/min, so keep Groq as a swappable adapter.
+## LLM & Fallback Chain
+`decide(goal, page, history, user_reply, profile_keys) -> (action, usage)` (with `usage.model_used`)
+- `LLM_PROVIDER`: `openrouter` (default) | `groq` | `gemini` | `fake`
+- `LLM_MODEL`: default `nvidia/nemotron-3.5-super-vl:free` (strict `json_schema`, multimodal-ready)
+- `LLM_FALLBACKS`: `openrouter:z-ai/glm-5.3:free,openrouter:recursive/flint-v1.1:free,groq:openai/gpt-oss-120b,groq:qwen/qwen3.8-27b,gemini:gemini-4-hydrogen,gemini:gemini-helium,gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite`
+  - **OpenRouter (`OPENROUTER_API_KEY`, `https://openrouter.ai/api/v1`):** pass `require_parameters: true` when using strict `json_schema`. All `:free` models share **20 RPM** and **50 RPD** (<\$10 lifetime credits) or **1,000 RPD** (≥\$10). Verify exact `z-ai/glm-5.3:free` vs `glm-5.3-flash:free` slug on OpenRouter.
+  - **Groq (`GROQ_API_KEY`):** free tier **8K TPM per model / 10 RPM / 100 RPD**. `openai/gpt-oss-120b` supports strict `json_schema`; `qwen/qwen3.8-27b` uses `json_object` + prompt schema reminder + Pydantic retry (same as `recursive/flint-v1.1:free`).
+  - **Gemini (`GEMINI_API_KEY`, `google-genai >= 3.8.0` Interactions API, `store=False`):** fallback chain `gemini-4-hydrogen` → `gemini-helium` (default thinking `high`; set `minimal`/`low` for faster steps) → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` (replaces deprecated `gemini-2.5-flash-lite`). Verify live AI Studio quotas when coding.
+- **Privacy (all free tiers):** OpenRouter `:free`, Groq free, and Gemini free may log prompts or train models — **use fake profile data and no real logged-in pages** during dev/evals.
 
 ## `backend/.env.example`
 ```env
 DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/ai_browser_guide
-LLM_PROVIDER=gemini
-LLM_MODEL=gemini-3.8-flash
-GEMINI_API_KEY=
+LLM_PROVIDER=openrouter
+LLM_MODEL=nvidia/nemotron-3.5-super-vl:free
+LLM_FALLBACKS=openrouter:z-ai/glm-5.3:free,openrouter:recursive/flint-v1.1:free,groq:openai/gpt-oss-120b,groq:qwen/qwen3.8-27b,gemini:gemini-4-hydrogen,gemini:gemini-helium,gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite
+OPENROUTER_API_KEY=
 GROQ_API_KEY=
+GEMINI_API_KEY=
 LLM_INPUT_USD_PER_MTOK=
 LLM_OUTPUT_USD_PER_MTOK=
-EXTENSION_ORIGIN=chrome-extension://REPLACE_WITH_FIXED_EXTENSION_ID
+EXTENSION_ORIGIN=chrome-extension://gfiiojldciigfocmcpbilgcfkebajfpe
 HOST=127.0.0.1
 PORT=8000
 ```
 
 ## Postgres (`schema.sql`)
 - `tasks`: `id (uuid pk), goal, mode, site (nullable until step 1), status, failure_reason, created_at, ended_at`
-- `steps`: `id (serial pk), task_id (fk), step, request_id (uuid unique), page_url, action (jsonb), target_label, value_used, user_reply, success, error, state_changed, latency_ms, input_tokens, output_tokens, created_at`
-- `eval_runs`: `id (serial pk), task_id (fk nullable), task_name, version, passed, steps_used, latency_ms, input_tokens, output_tokens, cost_usd, failure_reason, created_at`
+- `steps`: `id (serial pk), task_id (fk), step, request_id (uuid unique), page_url, action (jsonb), model_used, target_label, value_used, user_reply, success, error, state_changed, latency_ms, input_tokens, output_tokens, created_at`
+- `eval_runs`: `id (serial pk), task_id (fk nullable), task_name, version, model_used, passed, steps_used, latency_ms, input_tokens, output_tokens, cost_usd, failure_reason, created_at`
 - Note: never write raw profile PII to `steps.value_used` or `steps.action` — store placeholders (`{{profile.email}}`) only.

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "AI Browser Guide",
+  "version": "0.1.0",
+  "description": "A second cursor guides you through web tasks or does them for you.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3hwbl77zbG5i9cnNI9ZZytNxbC7jyhlzTq4yifvlhw3eFDfyD5Ep325ZgewQhLaOWQC8gw6tYuXe1FJ/UD6p7lsjwt540jwEyFX1NXdAq16Cc8rWBEH2n5F7CUYKeHCQKVASUAmYlSoqHZheymmN+AYP7t9EHy7LuADLEDW/Tk5ELAmQ6WUXuQx4//vRnY1QDFQdC7FNw0wNsUqV2w7gNF712HQCZqkASaCC3LGEQQ8bQBr2lB1k6oBTq8J3ww6khDq/GxqT1gkQVsWvq7czyPlyGcGW4dcuI5So3xu9BylSXU35Qlc/5r1SdotrqSUIogAp844aGBNEwFYI9RODewIDAQAB",
+  "permissions": ["sidePanel", "storage", "scripting", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Open AI Browser Guide"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  }
+}

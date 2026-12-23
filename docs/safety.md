@@ -3,7 +3,7 @@
 Perfect detection is impossible. When unsure, pause. The extension enforces these rules; the model cannot override them.
 
 ## Free-tier LLM privacy rule
-On Gemini's free tier, prompts may train Google's models. During development, testing, and evals, use **fake profile data only** and **no real logged-in pages**.
+On free-tier endpoints (OpenRouter `:free`, Groq free, and Gemini free), prompts may be logged or used to train models. During development, testing, and evals, use **fake profile data only** and **no real logged-in pages**.
 
 ## Sensitive fields
 Text checked: `label`, `placeholder`, `aria-label`, `name`, `id` (split camelCase, `_` and `-`), lowercased.
