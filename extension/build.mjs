@@ -12,6 +12,7 @@ mkdirSync(outdir, { recursive: true });
 await build({
   entryPoints: {
     background: resolve(root, "src/background.ts"),
+    content: resolve(root, "src/content.ts"),
     sidepanel: resolve(root, "src/sidepanel/main.tsx"),
   },
   outdir,
