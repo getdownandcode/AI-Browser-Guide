@@ -143,3 +143,63 @@ textarea:focus {
   background: var(--accent);
   color: var(--accent-text);
 }
+
+/* Temporary connection check (Ticket 03) */
+.temporary-check {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.temporary-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.temporary-badge {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.ping-button {
+  align-self: flex-start;
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.ping-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ping-button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.ping-result {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.ping-result code {
+  font-size: 12px;
+  color: var(--text);
+}

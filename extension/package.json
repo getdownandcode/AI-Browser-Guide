@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs && tsc --noEmit",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/core.test.ts"
   },
   "dependencies": {
     "react": "^19.3.1",

@@ -9,6 +9,7 @@ cd extension
 pnpm install
 pnpm build        # bundles to extension/dist and runs tsc --noEmit
 pnpm typecheck    # types only
+pnpm test         # node:test pure logic tests
 ```
 
 ## Load unpacked

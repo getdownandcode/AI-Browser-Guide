@@ -1,6 +1,8 @@
 import { useState } from "react";
+import type { Mode, PanelToWorkerMessage, PingResult } from "../core/messages";
+import { MAX_TEXT_LENGTH, validateMessageForRun } from "../core/messages";
 
-type Mode = "guide" | "do";
+type PanelPingStatus = PingResult | "worker_error";
 
 const MODES: ReadonlyArray<{ value: Mode; label: string }> = [
   { value: "guide", label: "Guide" },
@@ -8,12 +10,37 @@ const MODES: ReadonlyArray<{ value: Mode; label: string }> = [
 ];
 
 /**
- * Side panel shell for Ticket 02.
- * Holds only local form state until the task controller is wired in later tickets.
+ * Side panel shell. Holds local form state until the task controller is wired
+ * in later tickets. The connection-check section is temporary for Ticket 03.
  */
 export function App() {
   const [goal, setGoal] = useState("");
   const [mode, setMode] = useState<Mode>("guide");
+  const [pingResult, setPingResult] = useState<PanelPingStatus | null>(null);
+  const [pinging, setPinging] = useState(false);
+
+  async function pingActiveTab() {
+    setPinging(true);
+    const request: PanelToWorkerMessage = {
+      type: "TEST_PING_ACTIVE_TAB",
+      run_id: Date.now(),
+    };
+
+    try {
+      const response: unknown = await chrome.runtime.sendMessage(request);
+      const result = validateMessageForRun(response, request.run_id);
+      if (result.ok && result.message.type === "TEST_PING_RESULT") {
+        setPingResult(result.message.result);
+      } else {
+        setPingResult("worker_error");
+      }
+    } catch (error) {
+      console.error("Ping request failed:", error);
+      setPingResult("worker_error");
+    } finally {
+      setPinging(false);
+    }
+  }
 
   return (
     <main className="panel">
@@ -33,7 +60,7 @@ export function App() {
         <textarea
           id="goal"
           rows={4}
-          maxLength={500}
+          maxLength={MAX_TEXT_LENGTH}
           value={goal}
           onChange={(event) => setGoal(event.target.value)}
           placeholder="e.g. Fill this application form with my details"
@@ -59,6 +86,28 @@ export function App() {
           ))}
         </div>
       </div>
+
+      {/* TEMPORARY (Ticket 03): connection check; replaced by task controls in Ticket 13. */}
+      <section className="temporary-check">
+        <div className="temporary-header">
+          <span className="mode-label">Connection check</span>
+          <span className="temporary-badge">temporary · Ticket 03</span>
+        </div>
+        <button
+          type="button"
+          className="ping-button"
+          onClick={() => void pingActiveTab()}
+          disabled={pinging}
+        >
+          Ping active tab
+        </button>
+        {pingResult && (
+          <p className="ping-result" aria-live="polite">
+            Result: <code>{pingResult}</code>
+            {pingResult === "injection_failed" && " — reload this tab and try again."}
+          </p>
+        )}
+      </section>
     </main>
   );
 }
