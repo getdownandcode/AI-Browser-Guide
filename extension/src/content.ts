@@ -1,5 +1,5 @@
 import type { ContentToWorkerMessage } from "./core/messages";
-import { validateMessage } from "./core/messages";
+import { isTrustedExtensionSender, validateMessage } from "./core/messages";
 
 declare global {
   interface Window {
@@ -12,7 +12,12 @@ declare global {
 if (!window.__aiBrowserGuideContentLoaded) {
   window.__aiBrowserGuideContentLoaded = true;
 
-  chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+    // Only accept commands from our own service worker/extension context.
+    if (!isTrustedExtensionSender(sender, chrome.runtime.id)) {
+      return false;
+    }
+
     const result = validateMessage(message);
     if (!result.ok) {
       return false;

@@ -1,8 +1,8 @@
 import { useState } from "react";
-import type { PanelToWorkerMessage, PingResult } from "../core/messages";
-import { validateMessageForRun } from "../core/messages";
+import type { Mode, PanelToWorkerMessage, PingResult } from "../core/messages";
+import { MAX_TEXT_LENGTH, validateMessageForRun } from "../core/messages";
 
-type Mode = "guide" | "do";
+type PanelPingStatus = PingResult | "worker_error";
 
 const MODES: ReadonlyArray<{ value: Mode; label: string }> = [
   { value: "guide", label: "Guide" },
@@ -16,7 +16,7 @@ const MODES: ReadonlyArray<{ value: Mode; label: string }> = [
 export function App() {
   const [goal, setGoal] = useState("");
   const [mode, setMode] = useState<Mode>("guide");
-  const [pingResult, setPingResult] = useState<PingResult | null>(null);
+  const [pingResult, setPingResult] = useState<PanelPingStatus | null>(null);
   const [pinging, setPinging] = useState(false);
 
   async function pingActiveTab() {
@@ -32,11 +32,11 @@ export function App() {
       if (result.ok && result.message.type === "TEST_PING_RESULT") {
         setPingResult(result.message.result);
       } else {
-        setPingResult("injection_failed");
+        setPingResult("worker_error");
       }
     } catch (error) {
       console.error("Ping request failed:", error);
-      setPingResult("injection_failed");
+      setPingResult("worker_error");
     } finally {
       setPinging(false);
     }
@@ -60,7 +60,7 @@ export function App() {
         <textarea
           id="goal"
           rows={4}
-          maxLength={500}
+          maxLength={MAX_TEXT_LENGTH}
           value={goal}
           onChange={(event) => setGoal(event.target.value)}
           placeholder="e.g. Fill this application form with my details"
@@ -104,6 +104,7 @@ export function App() {
         {pingResult && (
           <p className="ping-result" aria-live="polite">
             Result: <code>{pingResult}</code>
+            {pingResult === "injection_failed" && " — reload this tab and try again."}
           </p>
         )}
       </section>

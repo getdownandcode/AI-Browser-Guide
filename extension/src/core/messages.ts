@@ -1,10 +1,14 @@
 /**
  * Shared message contract between side panel, service worker, and content script.
  * Pure TypeScript (no chrome.* or DOM APIs) so it can be unit-tested with node:test.
- * Shapes follow docs/architecture.md ("Internal Extension Messages").
+ * Shapes follow docs/architecture.md ("Internal Extension Messages"),
+ * docs/edges.md (error codes), and docs/safety.md (text length limits).
  */
 
-export type RunId = string | number;
+export const MAX_TEXT_LENGTH = 500;
+
+/** Incrementing non-negative integer counter owned by the service worker. */
+export type RunId = number;
 export type Mode = "guide" | "do";
 
 export type TaskStatus =
@@ -22,7 +26,23 @@ export type ConfirmDecision = "approve" | "reject";
 export type GuideEventType = "acted" | "url_changed" | "occluded";
 export type PingResult = "connected" | "unsupported_page" | "injection_failed";
 
+/** Fixed execution/page error codes from docs/edges.md. */
+export type ErrorCode =
+  | "occluded"
+  | "no_option"
+  | "not_found"
+  | "stale_snapshot"
+  | "disabled"
+  | "not_editable"
+  | "value_rejected"
+  | "blocked_by_safety"
+  | "user_rejected"
+  | "unsupported_page"
+  | "injection_failed"
+  | "timeout";
+
 export type ActionType = "click" | "type" | "select" | "scroll" | "ask_user" | "done" | "fail";
+export type ActionRisk = "low" | "medium" | "high";
 export type ScrollDirection = "up" | "down";
 
 /** Flat action shape from docs/architecture.md; per-action rules live in Pydantic later. */
@@ -32,7 +52,7 @@ export interface Action {
   element_id?: number | null;
   value?: string | null;
   reason?: string;
-  risk?: "low" | "medium" | "high";
+  risk?: ActionRisk;
   risk_reasons?: string[];
   expected?: string | null;
   clear_first?: boolean;
@@ -86,6 +106,7 @@ export type WorkerToPanelMessage =
       message: string | null;
       ui_log: string[];
       pending_confirm: ConfirmBinding | null;
+      // May hold an ErrorCode or task failure reason / display string.
       last_error: string | null;
     })
   // TEMPORARY (Ticket 03): result for the side panel connection check button.
@@ -108,7 +129,7 @@ export type ContentToWorkerMessage =
   | (RunEnvelope & {
       type: "ACTION_RESULT";
       success: boolean;
-      error: string | null;
+      error: ErrorCode | null;
       state_changed: boolean;
       target_label: string | null;
     });
@@ -147,6 +168,20 @@ const PING_RESULTS: readonly PingResult[] = [
   "unsupported_page",
   "injection_failed",
 ];
+const ERROR_CODES: readonly ErrorCode[] = [
+  "occluded",
+  "no_option",
+  "not_found",
+  "stale_snapshot",
+  "disabled",
+  "not_editable",
+  "value_rejected",
+  "blocked_by_safety",
+  "user_rejected",
+  "unsupported_page",
+  "injection_failed",
+  "timeout",
+];
 const ACTION_TYPES: readonly ActionType[] = [
   "click",
   "type",
@@ -156,18 +191,28 @@ const ACTION_TYPES: readonly ActionType[] = [
   "done",
   "fail",
 ];
+const ACTION_RISKS: readonly ActionRisk[] = ["low", "medium", "high"];
+const SCROLL_DIRECTIONS: readonly ScrollDirection[] = ["up", "down"];
 
-/** A run_id is a finite number or a non-empty string; the two kinds never compare equal. */
+/** A run_id is a non-negative safe integer (incremented on Stop/Pause). */
 export function isValidRunId(value: unknown): value is RunId {
-  if (typeof value === "number") {
-    return Number.isFinite(value);
-  }
-  return typeof value === "string" && value.trim().length > 0;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Only trust privileged messages from our own extension context (service worker
+ * or side panel), never from a web tab's content script or another extension.
+ */
+export function isTrustedExtensionSender(
+  sender: { id?: string; tab?: unknown } | undefined,
+  extensionId: string,
+): boolean {
+  return Boolean(sender) && sender?.id === extensionId && sender.tab === undefined;
 }
 
 /**
  * Validate the envelope (object with known type and valid run_id) plus
- * the required fields for that message type.
+ * the fields for that message type.
  */
 export function validateMessage(value: unknown): MessageValidation {
   if (!isRecord(value)) {
@@ -177,23 +222,28 @@ export function validateMessage(value: unknown): MessageValidation {
     return invalid("message type must be a string");
   }
   if (!isValidRunId(value.run_id)) {
-    return invalid("run_id must be a finite number or non-empty string");
+    return invalid("run_id must be a non-negative safe integer");
   }
+
+  const run_id = value.run_id;
 
   switch (value.type) {
     case "START_TASK":
       if (typeof value.goal !== "string" || value.goal.trim().length === 0) {
         return invalid("START_TASK requires a non-empty goal");
       }
+      if (value.goal.length > MAX_TEXT_LENGTH) {
+        return invalid(`START_TASK goal must be at most ${MAX_TEXT_LENGTH} characters`);
+      }
       if (!isOneOf(value.mode, MODES)) {
         return invalid("START_TASK requires mode guide|do");
       }
-      return valid(value);
+      return valid({ type: "START_TASK", run_id, goal: value.goal, mode: value.mode });
     case "SET_MODE":
       if (!isOneOf(value.mode, MODES)) {
         return invalid("SET_MODE requires mode guide|do");
       }
-      return valid(value);
+      return valid({ type: "SET_MODE", run_id, mode: value.mode });
     case "PAUSE":
     case "RESUME":
     case "STOP":
@@ -203,17 +253,20 @@ export function validateMessage(value: unknown): MessageValidation {
     case "PONG":
     case "CLEAR_CURSOR":
     case "TEST_PING_ACTIVE_TAB":
-      return valid(value);
+      return valid({ type: value.type, run_id });
     case "USER_REPLY":
       if (typeof value.text !== "string") {
         return invalid("USER_REPLY requires text");
       }
-      return valid(value);
+      if (value.text.length > MAX_TEXT_LENGTH) {
+        return invalid(`USER_REPLY text must be at most ${MAX_TEXT_LENGTH} characters`);
+      }
+      return valid({ type: "USER_REPLY", run_id, text: value.text });
     case "CONFIRM":
       if (!isOneOf(value.decision, CONFIRM_DECISIONS)) {
         return invalid("CONFIRM requires decision approve|reject");
       }
-      return valid(value);
+      return valid({ type: "CONFIRM", run_id, decision: value.decision });
     case "STATE_UPDATED":
       if (!isOneOf(value.status, TASK_STATUSES)) {
         return invalid("STATE_UPDATED requires a valid status");
@@ -239,12 +292,23 @@ export function validateMessage(value: unknown): MessageValidation {
       if (!isNullableString(value.last_error)) {
         return invalid("STATE_UPDATED requires last_error string or null");
       }
-      return valid(value);
+      return valid({
+        type: "STATE_UPDATED",
+        run_id,
+        status: value.status,
+        reason: value.reason,
+        pause_reason: value.pause_reason,
+        amber_warning: value.amber_warning,
+        message: value.message,
+        ui_log: value.ui_log,
+        pending_confirm: value.pending_confirm,
+        last_error: value.last_error,
+      });
     case "TEST_PING_RESULT":
       if (!isOneOf(value.result, PING_RESULTS)) {
         return invalid("TEST_PING_RESULT requires connected|unsupported_page|injection_failed");
       }
-      return valid(value);
+      return valid({ type: "TEST_PING_RESULT", run_id, result: value.result });
     case "OBSERVE":
       if (typeof value.snapshot_id !== "string") {
         return invalid("OBSERVE requires snapshot_id string");
@@ -252,7 +316,12 @@ export function validateMessage(value: unknown): MessageValidation {
       if (!isNumberArray(value.sticky_sensitive_ids)) {
         return invalid("OBSERVE requires sticky_sensitive_ids number array");
       }
-      return valid(value);
+      return valid({
+        type: "OBSERVE",
+        run_id,
+        snapshot_id: value.snapshot_id,
+        sticky_sensitive_ids: value.sticky_sensitive_ids,
+      });
     case "GUIDE":
       if (typeof value.snapshot_id !== "string") {
         return invalid("GUIDE requires snapshot_id string");
@@ -263,7 +332,13 @@ export function validateMessage(value: unknown): MessageValidation {
       if (typeof value.amber_warning !== "boolean") {
         return invalid("GUIDE requires amber_warning boolean");
       }
-      return valid(value);
+      return valid({
+        type: "GUIDE",
+        run_id,
+        snapshot_id: value.snapshot_id,
+        action: value.action,
+        amber_warning: value.amber_warning,
+      });
     case "ACT":
       if (typeof value.snapshot_id !== "string") {
         return invalid("ACT requires snapshot_id string");
@@ -274,12 +349,18 @@ export function validateMessage(value: unknown): MessageValidation {
       if (!isNullableString(value.resolved_value)) {
         return invalid("ACT requires resolved_value string or null");
       }
-      return valid(value);
+      return valid({
+        type: "ACT",
+        run_id,
+        snapshot_id: value.snapshot_id,
+        action: value.action,
+        resolved_value: value.resolved_value,
+      });
     case "CHECK_CONFIRM_TARGET":
       if (!isConfirmBinding(value.binding)) {
         return invalid("CHECK_CONFIRM_TARGET requires a confirm binding");
       }
-      return valid(value);
+      return valid({ type: "CHECK_CONFIRM_TARGET", run_id, binding: value.binding });
     case "PAGE_STATE":
       if (!isPageState(value.page_state)) {
         return invalid("PAGE_STATE requires page_state with snapshot_id, url, title");
@@ -287,7 +368,12 @@ export function validateMessage(value: unknown): MessageValidation {
       if (!isStringArray(value.redaction_notes)) {
         return invalid("PAGE_STATE requires redaction_notes string array");
       }
-      return valid(value);
+      return valid({
+        type: "PAGE_STATE",
+        run_id,
+        page_state: value.page_state,
+        redaction_notes: value.redaction_notes,
+      });
     case "GUIDE_EVENT":
       if (!isOneOf(value.event, GUIDE_EVENTS)) {
         return invalid("GUIDE_EVENT requires acted|url_changed|occluded");
@@ -295,21 +381,36 @@ export function validateMessage(value: unknown): MessageValidation {
       if (typeof value.snapshot_id !== "string") {
         return invalid("GUIDE_EVENT requires snapshot_id string");
       }
-      return valid(value);
+      return valid({
+        type: "GUIDE_EVENT",
+        run_id,
+        event: value.event,
+        snapshot_id: value.snapshot_id,
+      });
     case "ACTION_RESULT":
       if (typeof value.success !== "boolean" || typeof value.state_changed !== "boolean") {
         return invalid("ACTION_RESULT requires success and state_changed booleans");
       }
-      if (!isNullableString(value.error) || !isNullableString(value.target_label)) {
-        return invalid("ACTION_RESULT requires error and target_label strings or null");
+      if (value.error !== null && !isOneOf(value.error, ERROR_CODES)) {
+        return invalid("ACTION_RESULT error must be null or a known ErrorCode");
       }
-      return valid(value);
+      if (!isNullableString(value.target_label)) {
+        return invalid("ACTION_RESULT requires target_label string or null");
+      }
+      return valid({
+        type: "ACTION_RESULT",
+        run_id,
+        success: value.success,
+        error: value.error,
+        state_changed: value.state_changed,
+        target_label: value.target_label,
+      });
     default:
       return invalid(`unknown message type: ${value.type}`);
   }
 }
 
-/** Validate a reply and check that its run_id matches the request exactly (value and type). */
+/** Validate a reply and check that its run_id matches the request exactly. */
 export function validateMessageForRun(value: unknown, expectedRunId: RunId): MessageValidation {
   const result = validateMessage(value);
   if (!result.ok) {
@@ -321,8 +422,8 @@ export function validateMessageForRun(value: unknown, expectedRunId: RunId): Mes
   return result;
 }
 
-function valid(message: Record<string, unknown>): MessageValidation {
-  return { ok: true, message: message as unknown as ExtensionMessage };
+function valid(message: ExtensionMessage): MessageValidation {
+  return { ok: true, message };
 }
 
 function invalid(error: string): MessageValidation {
@@ -353,11 +454,54 @@ function isOneOf<T extends string>(value: unknown, allowed: readonly T[]): value
 }
 
 function isAction(value: unknown): value is Action {
-  return (
-    isRecord(value) &&
-    typeof value.snapshot_id === "string" &&
-    isOneOf(value.action, ACTION_TYPES)
-  );
+  if (!isRecord(value)) {
+    return false;
+  }
+  if (typeof value.snapshot_id !== "string" || !isOneOf(value.action, ACTION_TYPES)) {
+    return false;
+  }
+  if (
+    value.element_id !== undefined &&
+    value.element_id !== null &&
+    !(typeof value.element_id === "number" && Number.isInteger(value.element_id))
+  ) {
+    return false;
+  }
+  if (
+    value.value !== undefined &&
+    !(isNullableString(value.value) && (value.value === null || value.value.length <= MAX_TEXT_LENGTH))
+  ) {
+    return false;
+  }
+  if (value.reason !== undefined && typeof value.reason !== "string") {
+    return false;
+  }
+  if (value.risk !== undefined && !isOneOf(value.risk, ACTION_RISKS)) {
+    return false;
+  }
+  if (value.risk_reasons !== undefined && !isStringArray(value.risk_reasons)) {
+    return false;
+  }
+  if (value.expected !== undefined && !isNullableString(value.expected)) {
+    return false;
+  }
+  if (value.clear_first !== undefined && typeof value.clear_first !== "boolean") {
+    return false;
+  }
+  if (value.press_enter !== undefined && typeof value.press_enter !== "boolean") {
+    return false;
+  }
+  if (
+    value.direction !== undefined &&
+    value.direction !== null &&
+    !isOneOf(value.direction, SCROLL_DIRECTIONS)
+  ) {
+    return false;
+  }
+  if (value.message !== undefined && !isNullableString(value.message)) {
+    return false;
+  }
+  return true;
 }
 
 function isPageState(value: unknown): value is PageState {

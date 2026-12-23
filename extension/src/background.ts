@@ -4,8 +4,17 @@ import type {
   WorkerToContentMessage,
   WorkerToPanelMessage,
 } from "./core/messages";
-import { validateMessage, validateMessageForRun } from "./core/messages";
+import {
+  isTrustedExtensionSender,
+  validateMessage,
+  validateMessageForRun,
+} from "./core/messages";
 import { isRestrictedUrl } from "./core/restricted-urls";
+
+// Match docs/edges.md silence threshold so a native alert/confirm cannot hang forever.
+const PING_TIMEOUT_MS = 10_000;
+
+type PingAttempt = "pong" | "missing" | "timeout";
 
 // Clicking the toolbar icon opens the React side panel.
 chrome.sidePanel
@@ -23,8 +32,22 @@ async function pingTab(tab: chrome.tabs.Tab, runId: RunId): Promise<PingResult> 
   }
 
   const ping: WorkerToContentMessage = { type: "PING", run_id: runId };
-  if (await pingContentScript(tab.id, ping)) {
+  const firstAttempt = await pingContentScript(tab.id, ping);
+  if (firstAttempt === "pong") {
     return "connected";
+  }
+  if (firstAttempt === "timeout") {
+    return "injection_failed";
+  }
+
+  // Re-check the tab URL before injecting in case it navigated to a restricted page mid-flight.
+  try {
+    const freshTab = await chrome.tabs.get(tab.id);
+    if (isRestrictedUrl(freshTab.url)) {
+      return "unsupported_page";
+    }
+  } catch {
+    return "unsupported_page";
   }
 
   try {
@@ -37,20 +60,32 @@ async function pingTab(tab: chrome.tabs.Tab, runId: RunId): Promise<PingResult> 
     return "injection_failed";
   }
 
-  return (await pingContentScript(tab.id, ping)) ? "connected" : "injection_failed";
+  return (await pingContentScript(tab.id, ping)) === "pong" ? "connected" : "injection_failed";
 }
 
 async function pingContentScript(
   tabId: number,
   ping: WorkerToContentMessage,
-): Promise<boolean> {
+): Promise<PingAttempt> {
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<"timeout">((resolve) => {
+    timerId = setTimeout(() => resolve("timeout"), PING_TIMEOUT_MS);
+  });
+
   try {
-    const response: unknown = await chrome.tabs.sendMessage(tabId, ping);
-    const result = validateMessageForRun(response, ping.run_id);
-    return result.ok && result.message.type === "PONG";
-  } catch {
-    // No receiver yet (content script missing), or the tab navigated/closed.
-    return false;
+    const attempt = chrome.tabs
+      .sendMessage(tabId, ping)
+      .then((response: unknown): PingAttempt => {
+        const result = validateMessageForRun(response, ping.run_id);
+        return result.ok && result.message.type === "PONG" ? "pong" : "missing";
+      })
+      .catch((): PingAttempt => "missing");
+
+    return await Promise.race([attempt, timeoutPromise]);
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
   }
 }
 
@@ -63,7 +98,12 @@ async function handleTestPing(runId: RunId): Promise<PingResult> {
 }
 
 // TEMPORARY (Ticket 03): answers the side panel's "Ping active tab" connection check.
-chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+  // Reject privileged Panel->Worker messages sent from a content script or another extension.
+  if (!isTrustedExtensionSender(sender, chrome.runtime.id)) {
+    return false;
+  }
+
   const result = validateMessage(message);
   if (!result.ok || result.message.type !== "TEST_PING_ACTIVE_TAB") {
     return false;

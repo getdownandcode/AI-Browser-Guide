@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { isRestrictedUrl } from "../src/core/restricted-urls.ts";
 import {
+  MAX_TEXT_LENGTH,
+  isTrustedExtensionSender,
   isValidRunId,
   validateMessage,
   validateMessageForRun,
@@ -94,7 +96,7 @@ test("validateMessage accepts valid messages from every channel", () => {
     { type: "START_TASK", goal: "Fill the form", mode: "guide", run_id: 1 },
     { type: "SET_MODE", mode: "do", run_id: 1 },
     { type: "PAUSE", run_id: 1 },
-    { type: "RESUME", run_id: "run-2" },
+    { type: "RESUME", run_id: 2 },
     { type: "STOP", run_id: 1 },
     { type: "USER_REPLY", text: "Use the Friday bus", run_id: 1 },
     { type: "CONTINUE", run_id: 1 },
@@ -120,6 +122,14 @@ test("validateMessage accepts valid messages from every channel", () => {
     { type: "GUIDE_EVENT", event: "url_changed", snapshot_id: "s1", run_id: 1 },
     {
       type: "ACTION_RESULT",
+      success: false,
+      error: "occluded",
+      state_changed: false,
+      target_label: "Search",
+      run_id: 1,
+    },
+    {
+      type: "ACTION_RESULT",
       success: true,
       error: null,
       state_changed: true,
@@ -138,7 +148,24 @@ test("validateMessage accepts valid messages from every channel", () => {
 });
 
 test("validateMessage rejects missing or invalid run_id values", () => {
-  const invalidRunIds = [undefined, null, "", "   ", NaN, Infinity, -Infinity, true, {}, []];
+  const invalidRunIds = [
+    undefined,
+    null,
+    "",
+    "   ",
+    "1",
+    " 1 ",
+    "run-1",
+    -1,
+    1.5,
+    NaN,
+    Infinity,
+    -Infinity,
+    Number.MAX_SAFE_INTEGER + 1,
+    true,
+    {},
+    [],
+  ];
 
   for (const runId of invalidRunIds) {
     const result = validateMessage({ type: "PING", run_id: runId });
@@ -147,9 +174,11 @@ test("validateMessage rejects missing or invalid run_id values", () => {
 
   assert.equal(validateMessage({ type: "PING" }).ok, false);
   assert.equal(isValidRunId(0), true);
-  assert.equal(isValidRunId("run-1"), true);
+  assert.equal(isValidRunId(7), true);
+  assert.equal(isValidRunId(-1), false);
+  assert.equal(isValidRunId(1.5), false);
+  assert.equal(isValidRunId("run-1"), false);
   assert.equal(isValidRunId(Number.NaN), false);
-  assert.equal(isValidRunId(""), false);
 });
 
 test("validateMessage rejects unknown types and non-object messages", () => {
@@ -177,10 +206,12 @@ test("validateMessage rejects malformed payloads", () => {
 
   const invalidMessages = [
     { type: "START_TASK", goal: "   ", mode: "guide", run_id: 1 },
+    { type: "START_TASK", goal: "a".repeat(MAX_TEXT_LENGTH + 1), mode: "guide", run_id: 1 },
     { type: "START_TASK", goal: "Goal", mode: "fast", run_id: 1 },
     { type: "START_TASK", goal: 42, mode: "guide", run_id: 1 },
     { type: "SET_MODE", mode: "auto", run_id: 1 },
     { type: "USER_REPLY", text: 42, run_id: 1 },
+    { type: "USER_REPLY", text: "a".repeat(MAX_TEXT_LENGTH + 1), run_id: 1 },
     { type: "CONFIRM", decision: "maybe", run_id: 1 },
     { ...validState, status: "busy" },
     { ...validState, reason: "nope" },
@@ -195,6 +226,10 @@ test("validateMessage rejects malformed payloads", () => {
     { type: "OBSERVE", snapshot_id: "s1", sticky_sensitive_ids: ["1"], run_id: 1 },
     { type: "GUIDE", snapshot_id: "s1", action: { snapshot_id: "s1", action: "hover" }, amber_warning: false, run_id: 1 },
     { type: "GUIDE", snapshot_id: "s1", action: { snapshot_id: "s1", action: "click" }, amber_warning: "no", run_id: 1 },
+    { type: "GUIDE", snapshot_id: "s1", action: { snapshot_id: "s1", action: "click", element_id: 1.5 }, amber_warning: false, run_id: 1 },
+    { type: "GUIDE", snapshot_id: "s1", action: { snapshot_id: "s1", action: "type", value: "a".repeat(MAX_TEXT_LENGTH + 1) }, amber_warning: false, run_id: 1 },
+    { type: "GUIDE", snapshot_id: "s1", action: { snapshot_id: "s1", action: "click", risk: "critical" }, amber_warning: false, run_id: 1 },
+    { type: "GUIDE", snapshot_id: "s1", action: { snapshot_id: "s1", action: "scroll", direction: "left" }, amber_warning: false, run_id: 1 },
     { type: "ACT", snapshot_id: "s1", action: { snapshot_id: "s1", action: "type" }, resolved_value: 5, run_id: 1 },
     { type: "CHECK_CONFIRM_TARGET", binding: { run_id: 1, snapshot_id: "s1", element_id: 2, url: "https://example.com" }, run_id: 1 },
     { type: "PAGE_STATE", page_state: { snapshot_id: "s1", url: "https://example.com" }, redaction_notes: [], run_id: 1 },
@@ -203,6 +238,7 @@ test("validateMessage rejects malformed payloads", () => {
     { type: "GUIDE_EVENT", event: "acted", snapshot_id: 5, run_id: 1 },
     { type: "ACTION_RESULT", success: true, error: null, target_label: null, run_id: 1 },
     { type: "ACTION_RESULT", success: true, error: 5, state_changed: false, target_label: null, run_id: 1 },
+    { type: "ACTION_RESULT", success: false, error: "made_up_error", state_changed: false, target_label: null, run_id: 1 },
   ];
 
   for (const message of invalidMessages) {
@@ -210,12 +246,43 @@ test("validateMessage rejects malformed payloads", () => {
   }
 });
 
-test("validateMessageForRun matches run_id value and type", () => {
+test("validateMessageForRun matches run_id exactly", () => {
   const pong = { type: "PONG", run_id: 7 };
 
   assert.equal(validateMessageForRun(pong, 7).ok, true);
   assert.equal(validateMessageForRun(pong, 8).ok, false);
-  assert.equal(validateMessageForRun(pong, "7").ok, false);
   assert.equal(validateMessageForRun({ type: "PONG", run_id: "7" }, 7).ok, false);
   assert.equal(validateMessageForRun({ type: "NOPE", run_id: 7 }, 7).ok, false);
+});
+
+test("validateMessage enforces 500-char boundary limits", () => {
+  const maxText = "a".repeat(MAX_TEXT_LENGTH);
+  assert.equal(
+    validateMessage({ type: "START_TASK", goal: maxText, mode: "guide", run_id: 1 }).ok,
+    true,
+  );
+  assert.equal(
+    validateMessage({ type: "USER_REPLY", text: maxText, run_id: 1 }).ok,
+    true,
+  );
+  assert.equal(
+    validateMessage({
+      type: "GUIDE",
+      snapshot_id: "s1",
+      action: { snapshot_id: "s1", action: "type", value: maxText },
+      amber_warning: false,
+      run_id: 1,
+    }).ok,
+    true,
+  );
+});
+
+test("isTrustedExtensionSender allows only own extension context without a tab", () => {
+  const extId = "abcdefghijklmnop";
+  assert.equal(isTrustedExtensionSender({ id: extId }, extId), true);
+  assert.equal(isTrustedExtensionSender({ id: extId, tab: undefined }, extId), true);
+  assert.equal(isTrustedExtensionSender({ id: extId, tab: { id: 1 } }, extId), false);
+  assert.equal(isTrustedExtensionSender({ id: "other-extension" }, extId), false);
+  assert.equal(isTrustedExtensionSender({}, extId), false);
+  assert.equal(isTrustedExtensionSender(undefined, extId), false);
 });
