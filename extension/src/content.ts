@@ -1,5 +1,9 @@
 import type { ContentToWorkerMessage } from "./core/messages";
 import { isTrustedExtensionSender, validateMessage } from "./core/messages";
+import { observe, type ObserveResult } from "./core/page-observer";
+import {
+  highlightObservedElements,
+} from "./content-highlights";
 
 declare global {
   interface Window {
@@ -11,6 +15,9 @@ declare global {
 // an already-open tab that already has this script. Only register listeners once.
 if (!window.__aiBrowserGuideContentLoaded) {
   window.__aiBrowserGuideContentLoaded = true;
+
+  // Latest snapshot is replaced wholesale on every OBSERVE/TEST_OBSERVE.
+  let activeSnapshot: ObserveResult | null = null;
 
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
     // Only accept commands from our own service worker/extension context.
@@ -29,6 +36,29 @@ if (!window.__aiBrowserGuideContentLoaded) {
         run_id: result.message.run_id,
       };
       sendResponse(pong);
+    }
+
+    if (
+      result.message.type === "OBSERVE" ||
+      result.message.type === "TEST_OBSERVE"
+    ) {
+      const observed = observe(document, {
+        snapshotId: result.message.snapshot_id,
+      });
+      activeSnapshot = observed;
+      if (result.message.type === "TEST_OBSERVE") {
+        highlightObservedElements(
+          activeSnapshot.pageState.elements,
+          activeSnapshot.elementMap,
+        );
+      }
+      const pageStateMessage: ContentToWorkerMessage = {
+        type: "PAGE_STATE",
+        run_id: result.message.run_id,
+        page_state: activeSnapshot.pageState,
+        redaction_notes: activeSnapshot.redactions,
+      };
+      sendResponse(pageStateMessage);
     }
 
     return false;

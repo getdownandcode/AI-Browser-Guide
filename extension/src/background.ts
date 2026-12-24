@@ -1,4 +1,6 @@
 import type {
+  ContentToWorkerMessage,
+  ObserveDebugResult,
   PingResult,
   RunId,
   WorkerToContentMessage,
@@ -97,7 +99,89 @@ async function handleTestPing(runId: RunId): Promise<PingResult> {
   return pingTab(tab, runId);
 }
 
-// TEMPORARY (Ticket 03): answers the side panel's "Ping active tab" connection check.
+interface ObserveDebugReply {
+  result: ObserveDebugResult;
+  count: number;
+  omitted_count: number;
+}
+
+let debugObserveSequence = 0;
+
+async function requestTestObserve(
+  tabId: number,
+  runId: RunId,
+): Promise<ContentToWorkerMessage | null> {
+  debugObserveSequence += 1;
+  const observeMessage: WorkerToContentMessage = {
+    type: "TEST_OBSERVE",
+    run_id: runId,
+    snapshot_id: `debug-${runId}-${debugObserveSequence}`,
+  };
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<null>((resolve) => {
+    timerId = setTimeout(() => resolve(null), PING_TIMEOUT_MS);
+  });
+
+  try {
+    const request = chrome.tabs
+      .sendMessage(tabId, observeMessage)
+      .then((response: unknown): ContentToWorkerMessage | null => {
+        const validated = validateMessageForRun(response, runId);
+        if (!validated.ok || validated.message.type !== "PAGE_STATE") {
+          return null;
+        }
+        return validated.message;
+      })
+      .catch((): null => null);
+    const response = await Promise.race([request, timeoutPromise]);
+    return response;
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
+// TEMPORARY (Ticket 04): side-panel debug trigger reads + highlights the active tab.
+async function handleTestObserve(runId: RunId): Promise<ObserveDebugReply> {
+  const failed = (result: ObserveDebugResult): ObserveDebugReply => ({
+    result,
+    count: 0,
+    omitted_count: 0,
+  });
+
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || tab.id === undefined || isRestrictedUrl(tab.url)) {
+    return failed("unsupported_page");
+  }
+
+  // Reuse the Ticket 03 ping/inject path so already-open tabs get content.js.
+  const pingResult = await pingTab(tab, runId);
+  if (pingResult !== "connected") {
+    return failed(pingResult);
+  }
+
+  try {
+    const freshTab = await chrome.tabs.get(tab.id);
+    if (isRestrictedUrl(freshTab.url)) {
+      return failed("unsupported_page");
+    }
+  } catch {
+    return failed("unsupported_page");
+  }
+
+  const response = await requestTestObserve(tab.id, runId);
+  if (!response || response.type !== "PAGE_STATE") {
+    return failed("observe_failed");
+  }
+  return {
+    result: "connected",
+    count: response.page_state.elements.length,
+    omitted_count: response.page_state.omitted_count,
+  };
+}
+
+// TEMPORARY (Ticket 03/04): answers the side panel's connection/debug checks.
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   // Reject privileged Panel->Worker messages sent from a content script or another extension.
   if (!isTrustedExtensionSender(sender, chrome.runtime.id)) {
@@ -105,21 +189,45 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   }
 
   const result = validateMessage(message);
-  if (!result.ok || result.message.type !== "TEST_PING_ACTIVE_TAB") {
+  if (!result.ok) {
     return false;
   }
 
-  const { run_id } = result.message;
-  void handleTestPing(run_id)
-    .catch(() => "injection_failed" as const)
-    .then((pingResult) => {
-      const reply: WorkerToPanelMessage = {
-        type: "TEST_PING_RESULT",
-        run_id,
-        result: pingResult,
-      };
-      sendResponse(reply);
-    });
+  if (result.message.type === "TEST_PING_ACTIVE_TAB") {
+    const { run_id } = result.message;
+    void handleTestPing(run_id)
+      .catch(() => "injection_failed" as const)
+      .then((pingResult) => {
+        const reply: WorkerToPanelMessage = {
+          type: "TEST_PING_RESULT",
+          run_id,
+          result: pingResult,
+        };
+        sendResponse(reply);
+      });
+    return true;
+  }
 
-  return true;
+  if (result.message.type === "TEST_OBSERVE_ACTIVE_TAB") {
+    const { run_id } = result.message;
+    void handleTestObserve(run_id)
+      .catch(() => ({
+        result: "observe_failed" as const,
+        count: 0,
+        omitted_count: 0,
+      }))
+      .then((observeResult) => {
+        const reply: WorkerToPanelMessage = {
+          type: "TEST_OBSERVE_RESULT",
+          run_id,
+          result: observeResult.result,
+          count: observeResult.count,
+          omitted_count: observeResult.omitted_count,
+        };
+        sendResponse(reply);
+      });
+    return true;
+  }
+
+  return false;
 });

@@ -1,205 +1,450 @@
+/*
+ * Meadow Rise side panel
+ *
+ * Season Mix VF is a commercial local font and MV3 CSP forbids remote font
+ * fetches, so we reference a locally installed copy first and fall back to
+ * refined editorial-light serifs. To self-host later, place
+ * SeasonMixVF-Light.woff2 (or an open-licensed light serif such as Newsreader
+ * or Fraunces) in extension/src/assets/fonts/, copy it in build.mjs, and add an
+ * @font-face rule here.
+ */
+
 :root {
   color-scheme: light;
-  --bg: #f5f7fa;
-  --surface: #ffffff;
-  --text: #18202c;
-  --muted: #6b7685;
-  --border: #dfe4ea;
-  --accent: #2563eb;
-  --accent-text: #ffffff;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Season Mix VF", "Season Mix", "Iowan Old Style",
+    "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  --font-ui: "Season Mix VF", "Season Mix", "Avenir Next", "Inter",
+    -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+
+  --sky-top: #f4f4ef;
+  --sky-bottom: #e9ece3;
+  --sky-ink: #11140d;
+  --sky-sub: #3b4234;
+  --sky-line: rgba(17, 20, 13, 0.16);
+  --sky-line-hover: rgba(17, 20, 13, 0.32);
+  --sky-line-focus: rgba(17, 20, 13, 0.72);
+  --sky-placeholder: #5b6254;
+  --focus-sky: #11140d;
+
+  --ground: #253019;
+  --ground-ink: #eef1e6;
+  --ground-muted: #a9b49c;
+  --ground-line: rgba(238, 241, 230, 0.16);
+  --ground-warn: #f2d3b3;
+  --pill-bg: #ffffff;
+  --pill-ink: #11140d;
+  --track-bg: rgba(238, 241, 230, 0.045);
+  --focus-ground: #eef1e6;
+
+  --gutter: clamp(22px, 6.4vw, 28px);
+  --sky-height: clamp(455px, 64vh, 540px);
+
+  font-family: var(--font-ui);
+  font-weight: 300;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --sky-top: #121a26;
+    --sky-bottom: #27324a;
+    --sky-ink: #eef0e8;
+    --sky-sub: #b4bdb0;
+    --sky-line: rgba(238, 240, 232, 0.2);
+    --sky-line-hover: rgba(238, 240, 232, 0.36);
+    --sky-line-focus: rgba(238, 240, 232, 0.8);
+    --sky-placeholder: #9aa59a;
+    --focus-sky: #eef0e8;
+
+    --ground: #0d1510;
+    --ground-ink: #e7ebe1;
+    --ground-muted: #8d9a8a;
+    --ground-line: rgba(231, 235, 225, 0.13);
+    --pill-bg: #eef0e8;
+    --pill-ink: #0d1510;
+    --track-bg: rgba(231, 235, 225, 0.045);
+    --focus-ground: #e7ebe1;
+  }
+}
+
+/* Dark class override (mirrors the media query for .dark ancestors). */
+.dark {
+  color-scheme: dark;
+  --sky-top: #121a26;
+  --sky-bottom: #27324a;
+  --sky-ink: #eef0e8;
+  --sky-sub: #b4bdb0;
+  --sky-line: rgba(238, 240, 232, 0.2);
+  --sky-line-hover: rgba(238, 240, 232, 0.36);
+  --sky-line-focus: rgba(238, 240, 232, 0.8);
+  --sky-placeholder: #9aa59a;
+  --focus-sky: #eef0e8;
+
+  --ground: #0d1510;
+  --ground-ink: #e7ebe1;
+  --ground-muted: #8d9a8a;
+  --ground-line: rgba(231, 235, 225, 0.13);
+  --pill-bg: #eef0e8;
+  --pill-ink: #0d1510;
+  --track-bg: rgba(231, 235, 225, 0.045);
+  --focus-ground: #e7ebe1;
 }
 
 * {
   box-sizing: border-box;
 }
 
+html,
+body {
+  min-height: 100%;
+}
+
 body {
   margin: 0;
-  background: var(--bg);
-  color: var(--text);
+  overflow-x: hidden;
+  overflow-y: auto;
+  background: var(--ground);
+  color: var(--ground-ink);
+  font-family: var(--font-ui);
+  font-weight: 300;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .panel {
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
-  gap: 20px;
-  padding: 20px;
-  min-width: 280px;
-}
-
-.panel-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.eyebrow {
-  margin: 0 0 4px;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--muted);
-}
-
-h1 {
-  margin: 0;
-  font-size: 20px;
-  line-height: 1.25;
-}
-
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--surface);
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--muted);
-}
-
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #9aa4b2;
-}
-
-.field {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 14px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface);
-}
-
-.field label,
-.mode-label {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-textarea {
   width: 100%;
-  resize: vertical;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  font: inherit;
-  font-size: 14px;
-  line-height: 1.45;
-  color: var(--text);
-  background: var(--surface);
+  min-width: 280px;
+  min-height: 100vh;
+  overflow: hidden;
+  background: linear-gradient(
+    180deg,
+    var(--sky-top) 0,
+    var(--sky-bottom) var(--sky-height),
+    var(--ground) calc(var(--sky-height) + 120px)
+  );
+  color: var(--ground-ink);
+  font-family: var(--font-ui);
+  font-weight: 300;
 }
 
-textarea:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-  border-color: transparent;
+/* Painted Meadow Rise backdrop */
+
+.mr-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
 }
 
-.hint {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--muted);
+.mr-backdrop__scene {
+  position: absolute;
+  inset: 0 0 auto 0;
+  width: 100%;
+  z-index: 0;
 }
 
-.mode-row {
+.mr-backdrop__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.mr-backdrop__botany {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 1;
+  width: 100%;
+  height: clamp(210px, 36vh, 330px);
+  overflow: visible;
+  color: var(--ground-ink);
+  opacity: 0.09;
+}
+
+.mr-backdrop__botany path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.15;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.mr-backdrop__stem {
+  transform-box: view-box;
+  animation: mr-sway 9s ease-in-out infinite alternate;
+  animation-delay: calc(var(--sd, 0) * -1s);
+}
+
+@keyframes mr-sway {
+  from {
+    transform: rotate(-0.9deg);
+  }
+  to {
+    transform: rotate(1.1deg);
+  }
+}
+
+/* Sky zone */
+
+.sky-zone {
+  position: relative;
+  z-index: 1;
   display: flex;
-  align-items: center;
+  flex: none;
+  flex-direction: column;
+  align-items: stretch;
+  height: var(--sky-height);
+  padding: clamp(32px, 5.2vh, 46px) var(--gutter) 0;
+  color: var(--sky-ink);
+}
+
+.prompt-heading {
+  margin: 0;
+  color: var(--sky-ink);
+  font-family: var(--font-display);
+  font-size: clamp(34px, 10vw, 42px);
+  font-weight: 300;
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+}
+
+.prompt-heading__line {
+  display: block;
+}
+
+.goal-input {
+  display: block;
+  width: 100%;
+  min-height: 82px;
+  margin-top: clamp(14px, 2.2vh, 20px);
+  padding: 8px 0 9px;
+  border: 0;
+  border-bottom: 1px solid var(--sky-line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--sky-ink);
+  caret-color: var(--sky-ink);
+  font-family: var(--font-ui);
+  font-size: 15px;
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: -0.005em;
+  resize: none;
+  transition: border-color 220ms ease;
+}
+
+.goal-input::placeholder {
+  color: var(--sky-placeholder);
+  opacity: 1;
+}
+
+.goal-input:hover {
+  border-bottom-color: var(--sky-line-hover);
+}
+
+.goal-input:focus {
+  border-bottom-color: var(--sky-line-focus);
+  outline: none;
+}
+
+.goal-input:focus-visible {
+  border-radius: 2px;
+  outline: 2px solid var(--focus-sky);
+  outline-offset: 5px;
+}
+
+/* Forest ground zone */
+
+.forest-zone {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
   justify-content: space-between;
+  gap: 32px;
+  min-height: 258px;
+  padding: clamp(38px, 6vh, 54px) var(--gutter)
+    max(20px, env(safe-area-inset-bottom));
+  color: var(--ground-ink);
+}
+
+.mode-block {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
   gap: 12px;
 }
 
 .segmented {
   display: inline-flex;
+  align-items: center;
+  gap: 2px;
   padding: 3px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
+  border: 1px solid var(--ground-line);
+  border-radius: 999px;
+  background: var(--track-bg);
 }
 
 .segment {
-  padding: 7px 16px;
+  min-width: 68px;
+  padding: 7px 18px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 999px;
   background: transparent;
-  font: inherit;
+  color: var(--ground-muted);
+  font-family: var(--font-ui);
   font-size: 13px;
-  font-weight: 600;
-  color: var(--muted);
+  font-weight: 400;
+  line-height: 1.25;
   cursor: pointer;
+  transition:
+    background-color 180ms ease,
+    color 180ms ease;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.segment:hover:not(.active) {
+  color: var(--ground-ink);
 }
 
 .segment.active {
-  background: var(--accent);
-  color: var(--accent-text);
+  background: var(--pill-bg);
+  color: var(--pill-ink);
+  font-weight: 500;
 }
 
-/* Temporary connection check (Ticket 03) */
-.temporary-check {
+.segment:focus-visible {
+  outline: 2px solid var(--focus-ground);
+  outline-offset: 3px;
+}
+
+.mode-description {
+  margin: 0;
+  color: var(--ground-muted);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+/* Quiet temporary Ticket 03 utility */
+
+.utility {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  border: 1px dashed var(--border);
-  border-radius: 12px;
-  background: var(--surface);
+  gap: 14px;
 }
 
-.temporary-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+.utility-rule {
+  width: 100%;
+  height: 1px;
+  background: var(--ground-line);
 }
 
-.temporary-badge {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--muted);
+.utility-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: 14px;
+  min-height: 20px;
 }
 
 .ping-button {
-  align-self: flex-start;
-  padding: 7px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
+  justify-self: start;
+  padding: 0 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--ground-muted);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-decoration-color: var(--ground-line);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
   cursor: pointer;
+  transition:
+    color 180ms ease,
+    text-decoration-color 180ms ease;
+  -webkit-appearance: none;
+  appearance: none;
 }
 
 .ping-button:hover:not(:disabled) {
-  border-color: var(--accent);
-  color: var(--accent);
+  color: var(--ground-ink);
+  text-decoration-color: var(--ground-muted);
 }
 
 .ping-button:disabled {
   cursor: default;
-  opacity: 0.6;
+  opacity: 0.65;
+}
+
+.ping-button:focus-visible {
+  border-radius: 2px;
+  outline: 2px solid var(--focus-ground);
+  outline-offset: 4px;
 }
 
 .ping-result {
+  min-width: 0;
   margin: 0;
-  font-size: 13px;
-  color: var(--muted);
+  color: var(--ground-muted);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  overflow-wrap: break-word;
 }
 
 .ping-result code {
-  font-size: 12px;
-  color: var(--text);
+  color: var(--ground-ink);
+  font-family: var(--font-ui);
+  font-size: inherit;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+}
+
+.ping-result[data-result="injection_failed"],
+.ping-result[data-result="observe_failed"],
+.ping-result[data-result="worker_error"] {
+  color: var(--ground-warn);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mr-backdrop__stem {
+    animation: none;
+  }
+
+  .goal-input,
+  .segment,
+  .ping-button {
+    transition: none;
+  }
 }

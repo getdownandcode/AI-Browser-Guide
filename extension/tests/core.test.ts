@@ -2,6 +2,24 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { isRestrictedUrl } from "../src/core/restricted-urls.ts";
 import {
+  MAX_ALERTS,
+  MAX_HEADINGS,
+  MAX_LABEL_LENGTH,
+  MAX_OPTIONS,
+  MAX_PAGE_ELEMENTS,
+  MAX_PAGE_TEXT_LENGTH,
+  MAX_VALUE_LENGTH,
+  capOptions,
+  chooseLabel,
+  createElementMap,
+  createSnapshotId,
+  normalizeWhitespace,
+  rankCandidates,
+  stripUrlQueryAndFragment,
+  truncateText,
+  withFieldsetLegend,
+} from "../src/core/page-observer.ts";
+import {
   MAX_TEXT_LENGTH,
   isTrustedExtensionSender,
   isValidRunId,
@@ -91,6 +109,37 @@ test("validateMessage accepts valid messages from every channel", () => {
     fingerprint: "button|submit",
   };
   const action = { snapshot_id: "s1", action: "click", element_id: 4 };
+  const pageElement = {
+    id: 1,
+    tag: "input",
+    role: "textbox",
+    input_type: "text",
+    label: "From",
+    value: "",
+    filled: false,
+    checked: null,
+    expanded: null,
+    disabled: false,
+    required: true,
+    options: null,
+    options_truncated: false,
+    in_viewport: true,
+    sensitive: null,
+    error: null,
+  };
+  const pageState = {
+    snapshot_id: "s1",
+    url: "https://example.com/path",
+    title: "Example",
+    headings: ["Book tickets"],
+    alerts: ["Date is required"],
+    text: "Step 1 of 3",
+    omitted_count: 0,
+    has_captcha: false,
+    has_payment_frame: false,
+    iframe_count: 0,
+    elements: [pageElement],
+  };
 
   const validMessages = [
     { type: "START_TASK", goal: "Fill the form", mode: "guide", run_id: 1 },
@@ -103,11 +152,20 @@ test("validateMessage accepts valid messages from every channel", () => {
     { type: "CONFIRM", decision: "approve", run_id: 1 },
     { type: "GET_STATE", run_id: 1 },
     { type: "TEST_PING_ACTIVE_TAB", run_id: 1 },
+    { type: "TEST_OBSERVE_ACTIVE_TAB", run_id: 1 },
     validState,
     { ...validState, pending_confirm: binding },
     { type: "TEST_PING_RESULT", run_id: 1, result: "connected" },
+    {
+      type: "TEST_OBSERVE_RESULT",
+      run_id: 1,
+      result: "connected",
+      count: 1,
+      omitted_count: 0,
+    },
     { type: "PING", run_id: 1 },
     { type: "OBSERVE", snapshot_id: "s1", sticky_sensitive_ids: [2, 3], run_id: 1 },
+    { type: "TEST_OBSERVE", snapshot_id: "s1", run_id: 1 },
     { type: "GUIDE", snapshot_id: "s1", action, amber_warning: true, run_id: 1 },
     { type: "ACT", snapshot_id: "s1", action, resolved_value: null, run_id: 1 },
     { type: "CLEAR_CURSOR", run_id: 1 },
@@ -115,7 +173,7 @@ test("validateMessage accepts valid messages from every channel", () => {
     { type: "PONG", run_id: 1 },
     {
       type: "PAGE_STATE",
-      page_state: { snapshot_id: "s1", url: "https://example.com", title: "Example" },
+      page_state: pageState,
       redaction_notes: ["email redacted"],
       run_id: 1,
     },
@@ -222,6 +280,28 @@ test("validateMessage rejects malformed payloads", () => {
     { ...validState, pending_confirm: { run_id: 1 } },
     { ...validState, last_error: 42 },
     { type: "TEST_PING_RESULT", result: "ok", run_id: 1 },
+    { type: "TEST_OBSERVE", snapshot_id: 5, run_id: 1 },
+    {
+      type: "TEST_OBSERVE_RESULT",
+      result: "ok",
+      count: 0,
+      omitted_count: 0,
+      run_id: 1,
+    },
+    {
+      type: "TEST_OBSERVE_RESULT",
+      result: "connected",
+      count: -1,
+      omitted_count: 0,
+      run_id: 1,
+    },
+    {
+      type: "TEST_OBSERVE_RESULT",
+      result: "connected",
+      count: 0,
+      omitted_count: 1.5,
+      run_id: 1,
+    },
     { type: "OBSERVE", snapshot_id: 5, sticky_sensitive_ids: [], run_id: 1 },
     { type: "OBSERVE", snapshot_id: "s1", sticky_sensitive_ids: ["1"], run_id: 1 },
     { type: "GUIDE", snapshot_id: "s1", action: { snapshot_id: "s1", action: "hover" }, amber_warning: false, run_id: 1 },
@@ -234,6 +314,43 @@ test("validateMessage rejects malformed payloads", () => {
     { type: "CHECK_CONFIRM_TARGET", binding: { run_id: 1, snapshot_id: "s1", element_id: 2, url: "https://example.com" }, run_id: 1 },
     { type: "PAGE_STATE", page_state: { snapshot_id: "s1", url: "https://example.com" }, redaction_notes: [], run_id: 1 },
     { type: "PAGE_STATE", page_state: { snapshot_id: "s1", url: "https://example.com", title: "x" }, redaction_notes: "none", run_id: 1 },
+    {
+      type: "PAGE_STATE",
+      page_state: {
+        snapshot_id: "s1",
+        url: "https://example.com",
+        title: "Example",
+        headings: [],
+        alerts: [],
+        text: "",
+        omitted_count: 0,
+        has_captcha: false,
+        has_payment_frame: false,
+        iframe_count: 0,
+        elements: [
+          {
+            id: 1,
+            tag: "input",
+            role: "textbox",
+            input_type: "text",
+            label: "From",
+            value: "",
+            filled: false,
+            checked: null,
+            expanded: null,
+            disabled: false,
+            required: false,
+            options: null,
+            options_truncated: false,
+            in_viewport: true,
+            sensitive: "unknown",
+            error: null,
+          },
+        ],
+      },
+      redaction_notes: [],
+      run_id: 1,
+    },
     { type: "GUIDE_EVENT", event: "clicked", snapshot_id: "s1", run_id: 1 },
     { type: "GUIDE_EVENT", event: "acted", snapshot_id: 5, run_id: 1 },
     { type: "ACTION_RESULT", success: true, error: null, target_label: null, run_id: 1 },
@@ -285,4 +402,155 @@ test("isTrustedExtensionSender allows only own extension context without a tab",
   assert.equal(isTrustedExtensionSender({ id: "other-extension" }, extId), false);
   assert.equal(isTrustedExtensionSender({}, extId), false);
   assert.equal(isTrustedExtensionSender(undefined, extId), false);
+});
+
+test("stripUrlQueryAndFragment removes query strings and fragments", () => {
+  assert.equal(
+    stripUrlQueryAndFragment("https://site.com/path?utm=1#hero"),
+    "https://site.com/path",
+  );
+  assert.equal(
+    stripUrlQueryAndFragment("http://localhost:5173/form?query=1#section"),
+    "http://localhost:5173/form",
+  );
+  assert.equal(
+    stripUrlQueryAndFragment("https://site.com/path#frag?notquery"),
+    "https://site.com/path",
+  );
+  assert.equal(stripUrlQueryAndFragment("https://site.com/path?"), "https://site.com/path");
+  assert.equal(stripUrlQueryAndFragment("https://site.com/path"), "https://site.com/path");
+  assert.equal(
+    stripUrlQueryAndFragment(" https://site.com/a%3Fb?x=1 "),
+    "https://site.com/a%3Fb",
+  );
+});
+
+test("PageState caps, truncation and whitespace normalization match the contract", () => {
+  assert.equal(MAX_PAGE_ELEMENTS, 150);
+  assert.equal(MAX_LABEL_LENGTH, 80);
+  assert.equal(MAX_VALUE_LENGTH, 80);
+  assert.equal(MAX_OPTIONS, 30);
+  assert.equal(MAX_HEADINGS, 10);
+  assert.equal(MAX_ALERTS, 5);
+  assert.equal(MAX_PAGE_TEXT_LENGTH, 2000);
+
+  assert.equal(truncateText("a".repeat(95), MAX_LABEL_LENGTH), "a".repeat(80));
+  assert.equal(truncateText("short", MAX_VALUE_LENGTH), "short");
+  assert.equal(normalizeWhitespace("  A\n\t  B   C  "), "A B C");
+});
+
+test("chooseLabel follows docs/edges.md priority and truncates at 80 chars", () => {
+  const candidates = {
+    labelledBy: "Labelled by",
+    ariaLabel: "Aria label",
+    label: "Label text",
+    placeholder: "Placeholder",
+    title: "Title text",
+    text: "Visible text",
+    imgAlt: "Alt text",
+    buttonValue: "Button value",
+    name: "field_name",
+  };
+  const keys = [
+    "labelledBy",
+    "ariaLabel",
+    "label",
+    "placeholder",
+    "title",
+    "text",
+    "imgAlt",
+    "buttonValue",
+    "name",
+  ] as const;
+
+  for (const key of keys) {
+    assert.equal(chooseLabel(candidates), candidates[key], `expected ${key}`);
+    delete candidates[key];
+  }
+  assert.equal(chooseLabel({}), "");
+  assert.equal(chooseLabel({ label: "   ", name: "  Field\n\tName  " }), "Field Name");
+
+  const long = "x".repeat(100);
+  assert.equal(chooseLabel({ label: long }).length, 80);
+  assert.equal(chooseLabel({ placeholder: long }).length, 80);
+});
+
+test("withFieldsetLegend prefixes radio/checkbox labels and caps at 80 chars", () => {
+  assert.equal(withFieldsetLegend("Express", "Delivery"), "Delivery: Express");
+  assert.equal(withFieldsetLegend("Express", "   "), "Express");
+  assert.equal(withFieldsetLegend("", "Delivery"), "Delivery");
+  assert.equal(withFieldsetLegend("", ""), "");
+  assert.equal(withFieldsetLegend("  Express\n delivery ", "  Delivery   mode "), "Delivery mode: Express delivery");
+
+  const prefixed = withFieldsetLegend("a".repeat(80), "Delivery");
+  assert.equal(prefixed.length, 80);
+  assert.ok(prefixed.startsWith("Delivery: "));
+});
+
+test("capOptions keeps 30 labels and flags truncation", () => {
+  const thirty = Array.from({ length: 30 }, (_, index) => `Option ${index + 1}`);
+  const exact = capOptions(thirty);
+  assert.equal(exact.options.length, 30);
+  assert.equal(exact.options_truncated, false);
+  assert.equal(exact.options[29], "Option 30");
+
+  const thirtyOne = [...thirty, "Option 31"];
+  const overflow = capOptions(thirtyOne);
+  assert.equal(overflow.options.length, 30);
+  assert.equal(overflow.options_truncated, true);
+  assert.equal(overflow.options[29], "Option 30");
+  assert.equal(thirtyOne.length, 31);
+
+  const long = capOptions(["x".repeat(100)]);
+  assert.equal(long.options[0].length, 80);
+
+  const withBlank = capOptions(Array.from({ length: 31 }, (_, index) => (index === 0 ? "" : `Item ${index}`)));
+  assert.equal(withBlank.options.length, 30);
+  assert.equal(withBlank.options_truncated, true);
+});
+
+test("rankCandidates orders modal -> viewport -> form fields -> rest stably", () => {
+  const candidates = [
+    { id: "rest", inModal: false, inViewport: false, isFormField: false },
+    { id: "field", inModal: false, inViewport: false, isFormField: true },
+    { id: "viewport-rest-a", inModal: false, inViewport: true, isFormField: false },
+    { id: "viewport-field-a", inModal: false, inViewport: true, isFormField: true },
+    { id: "modal-field", inModal: true, inViewport: false, isFormField: true },
+    { id: "modal-rest", inModal: true, inViewport: false, isFormField: false },
+    { id: "viewport-rest-b", inModal: false, inViewport: true, isFormField: false },
+    { id: "field-b", inModal: false, inViewport: false, isFormField: true },
+  ];
+  const ranked = rankCandidates(candidates).map((candidate) => candidate.id);
+  assert.deepEqual(ranked, [
+    "modal-field",
+    "modal-rest",
+    "viewport-field-a",
+    "viewport-rest-a",
+    "viewport-rest-b",
+    "field",
+    "field-b",
+    "rest",
+  ]);
+  assert.equal(rankCandidates(candidates)[0].id, "modal-field");
+});
+
+test("element map and snapshot ids are rebuilt fresh for each snapshot", () => {
+  const firstElement = { name: "first" };
+  const secondElement = { name: "second" };
+  const firstMap = createElementMap([[1, firstElement]]);
+  const secondMap = createElementMap([[1, secondElement]]);
+
+  assert.ok(firstMap !== secondMap);
+  assert.ok(firstMap.get(1) instanceof WeakRef);
+  assert.equal(firstMap.get(1)?.deref(), firstElement);
+  assert.equal(secondMap.get(1)?.deref(), secondElement);
+
+  const sameElementA = createElementMap([[1, firstElement]]);
+  const sameElementB = createElementMap([[1, firstElement]]);
+  assert.notEqual(sameElementA.get(1), sameElementB.get(1));
+
+  const idA = createSnapshotId();
+  const idB = createSnapshotId();
+  assert.ok(idA.length > 0);
+  assert.notEqual(idA, idB);
 });
