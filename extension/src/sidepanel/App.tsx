@@ -5,6 +5,7 @@ import type {
   ObserveDebugResult,
   PanelToWorkerMessage,
   PingResult,
+  WorkerToPanelMessage,
 } from "../core/messages";
 import { MAX_TEXT_LENGTH, validateMessageForRun } from "../core/messages";
 
@@ -41,6 +42,30 @@ const OBSERVE_RESULT_HINTS: Record<Exclude<PanelObserveStatus, "connected">, str
   worker_error: " — reload the extension and try again.",
 };
 
+let panelRunSequence = 0;
+
+function nextRunId(): number {
+  panelRunSequence += 1;
+  return panelRunSequence;
+}
+
+async function sendPanelMessage<R extends WorkerToPanelMessage["type"]>(
+  request: PanelToWorkerMessage,
+  responseType: R,
+): Promise<Extract<WorkerToPanelMessage, { type: R }> | null> {
+  try {
+    const response: unknown = await chrome.runtime.sendMessage(request);
+    const result = validateMessageForRun(response, request.run_id);
+    if (result.ok && result.message.type === responseType) {
+      return result.message as Extract<WorkerToPanelMessage, { type: R }>;
+    }
+    return null;
+  } catch (error) {
+    console.error(`${request.type} request failed:`, error);
+    return null;
+  }
+}
+
 /**
  * Side panel shell. Holds local form state until the task controller is wired
  * in later tickets. The connection check is temporary for Ticket 03.
@@ -56,22 +81,12 @@ export function App() {
 
   async function pingActiveTab() {
     setPinging(true);
-    const request: PanelToWorkerMessage = {
-      type: "TEST_PING_ACTIVE_TAB",
-      run_id: Date.now(),
-    };
-
     try {
-      const response: unknown = await chrome.runtime.sendMessage(request);
-      const result = validateMessageForRun(response, request.run_id);
-      if (result.ok && result.message.type === "TEST_PING_RESULT") {
-        setPingResult(result.message.result);
-      } else {
-        setPingResult("worker_error");
-      }
-    } catch (error) {
-      console.error("Ping request failed:", error);
-      setPingResult("worker_error");
+      const response = await sendPanelMessage(
+        { type: "TEST_PING_ACTIVE_TAB", run_id: nextRunId() },
+        "TEST_PING_RESULT",
+      );
+      setPingResult(response ? response.result : "worker_error");
     } finally {
       setPinging(false);
     }
@@ -79,16 +94,13 @@ export function App() {
 
   async function debugReadPage() {
     setObserving(true);
-    const request: PanelToWorkerMessage = {
-      type: "TEST_OBSERVE_ACTIVE_TAB",
-      run_id: Date.now(),
-    };
-
     try {
-      const response: unknown = await chrome.runtime.sendMessage(request);
-      const result = validateMessageForRun(response, request.run_id);
-      if (result.ok && result.message.type === "TEST_OBSERVE_RESULT") {
-        const { result: status, count, omitted_count } = result.message;
+      const response = await sendPanelMessage(
+        { type: "TEST_OBSERVE_ACTIVE_TAB", run_id: nextRunId() },
+        "TEST_OBSERVE_RESULT",
+      );
+      if (response) {
+        const { result: status, count, omitted_count } = response;
         setObserveOutcome({ result: status, count, omitted_count });
         if (status === "connected") {
           console.log(
@@ -100,9 +112,6 @@ export function App() {
       } else {
         setObserveOutcome({ result: "worker_error", count: 0, omitted_count: 0 });
       }
-    } catch (error) {
-      console.error("Debug observe request failed:", error);
-      setObserveOutcome({ result: "worker_error", count: 0, omitted_count: 0 });
     } finally {
       setObserving(false);
     }

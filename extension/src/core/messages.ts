@@ -246,7 +246,7 @@ const SCROLL_DIRECTIONS: readonly ScrollDirection[] = ["up", "down"];
 
 /** A run_id is a non-negative safe integer (incremented on Stop/Pause). */
 export function isValidRunId(value: unknown): value is RunId {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  return isNonNegativeInteger(value);
 }
 
 /**

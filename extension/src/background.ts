@@ -65,30 +65,38 @@ async function pingTab(tab: chrome.tabs.Tab, runId: RunId): Promise<PingResult> 
   return (await pingContentScript(tab.id, ping)) === "pong" ? "connected" : "injection_failed";
 }
 
-async function pingContentScript(
+async function sendToTabWithTimeout<T>(
   tabId: number,
-  ping: WorkerToContentMessage,
-): Promise<PingAttempt> {
+  message: WorkerToContentMessage,
+  timeoutResult: T,
+  mapResponse: (response: unknown) => T,
+): Promise<T> {
   let timerId: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<"timeout">((resolve) => {
-    timerId = setTimeout(() => resolve("timeout"), PING_TIMEOUT_MS);
+  const timeoutPromise = new Promise<T>((resolve) => {
+    timerId = setTimeout(() => resolve(timeoutResult), PING_TIMEOUT_MS);
   });
 
   try {
-    const attempt = chrome.tabs
-      .sendMessage(tabId, ping)
-      .then((response: unknown): PingAttempt => {
-        const result = validateMessageForRun(response, ping.run_id);
-        return result.ok && result.message.type === "PONG" ? "pong" : "missing";
-      })
-      .catch((): PingAttempt => "missing");
-
-    return await Promise.race([attempt, timeoutPromise]);
+    const request = chrome.tabs
+      .sendMessage(tabId, message)
+      .then(mapResponse)
+      .catch(() => mapResponse(undefined));
+    return await Promise.race([request, timeoutPromise]);
   } finally {
     if (timerId !== undefined) {
       clearTimeout(timerId);
     }
   }
+}
+
+async function pingContentScript(
+  tabId: number,
+  ping: WorkerToContentMessage,
+): Promise<PingAttempt> {
+  return sendToTabWithTimeout<PingAttempt>(tabId, ping, "timeout", (response) => {
+    const result = validateMessageForRun(response, ping.run_id);
+    return result.ok && result.message.type === "PONG" ? "pong" : "missing";
+  });
 }
 
 async function handleTestPing(runId: RunId): Promise<PingResult> {
@@ -117,29 +125,18 @@ async function requestTestObserve(
     run_id: runId,
     snapshot_id: `debug-${runId}-${debugObserveSequence}`,
   };
-  let timerId: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<null>((resolve) => {
-    timerId = setTimeout(() => resolve(null), PING_TIMEOUT_MS);
-  });
-
-  try {
-    const request = chrome.tabs
-      .sendMessage(tabId, observeMessage)
-      .then((response: unknown): ContentToWorkerMessage | null => {
-        const validated = validateMessageForRun(response, runId);
-        if (!validated.ok || validated.message.type !== "PAGE_STATE") {
-          return null;
-        }
-        return validated.message;
-      })
-      .catch((): null => null);
-    const response = await Promise.race([request, timeoutPromise]);
-    return response;
-  } finally {
-    if (timerId !== undefined) {
-      clearTimeout(timerId);
-    }
-  }
+  return sendToTabWithTimeout<ContentToWorkerMessage | null>(
+    tabId,
+    observeMessage,
+    null,
+    (response) => {
+      const validated = validateMessageForRun(response, runId);
+      if (!validated.ok || validated.message.type !== "PAGE_STATE") {
+        return null;
+      }
+      return validated.message;
+    },
+  );
 }
 
 // TEMPORARY (Ticket 04): side-panel debug trigger reads + highlights the active tab.
@@ -151,7 +148,7 @@ async function handleTestObserve(runId: RunId): Promise<ObserveDebugReply> {
   });
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || tab.id === undefined || isRestrictedUrl(tab.url)) {
+  if (!tab || tab.id === undefined) {
     return failed("unsupported_page");
   }
 
@@ -159,15 +156,6 @@ async function handleTestObserve(runId: RunId): Promise<ObserveDebugReply> {
   const pingResult = await pingTab(tab, runId);
   if (pingResult !== "connected") {
     return failed(pingResult);
-  }
-
-  try {
-    const freshTab = await chrome.tabs.get(tab.id);
-    if (isRestrictedUrl(freshTab.url)) {
-      return failed("unsupported_page");
-    }
-  } catch {
-    return failed("unsupported_page");
   }
 
   const response = await requestTestObserve(tab.id, runId);

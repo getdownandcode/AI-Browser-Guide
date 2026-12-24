@@ -23,7 +23,10 @@ export const MAX_PAGE_TEXT_LENGTH = 2000;
 const MAX_TEXT_COLLECT_LENGTH = 4000;
 
 export const OBSERVER_ATTRIBUTE = "data-ai-browser-guide";
-const DEBUG_ATTRIBUTE = OBSERVER_ATTRIBUTE;
+const NODE_ELEMENT = 1;
+const NODE_TEXT = 3;
+const NODE_DOCUMENT = 9;
+const NODE_DOCUMENT_FRAGMENT = 11;
 const SKIP_TEXT_TAGS = new Set([
   "script",
   "style",
@@ -35,6 +38,7 @@ const SKIP_TEXT_TAGS = new Set([
   "link",
   "option",
   "select",
+  "svg",
 ]);
 const INTERACTIVE_ROLES = new Set([
   "button",
@@ -224,6 +228,9 @@ export interface ObserveResult {
 
 interface CandidateMeta extends RankableCandidate {
   element: Element;
+  tag: string;
+  inputType: string | null;
+  role: string;
 }
 
 /**
@@ -245,23 +252,26 @@ export function observe(
   const isVisible = (element: Element): boolean => {
     const cached = visibility.get(element);
     if (cached !== undefined) return cached;
-    const visible = computeElementVisibility(element);
+    const visible = isElementVisible(element);
     visibility.set(element, visible);
     return visible;
   };
 
-  forEachElement(doc, (element) => {
+  walkElements(doc, (element) => {
     const tag = element.localName.toLowerCase();
-    const isHeading =
-      /^h[1-6]$/.test(tag) || firstRoleToken(element) === "heading";
+    const explicitRole = firstRoleToken(element);
+    const inputType = tag === "input" ? inputTypeOf(element) : null;
+    const interactive = isInteractiveElement(element, tag, inputType, explicitRole);
+    const isHeading = /^h[1-6]$/.test(tag) || explicitRole === "heading";
     const isAlert =
-      firstRoleToken(element) === "alert" ||
+      explicitRole === "alert" ||
       (element.getAttribute("aria-live") ?? "").toLowerCase() === "assertive";
 
-    if (!isHeading && !isAlert && !isInteractiveElement(element, tag)) {
+    if (!isHeading && !isAlert && !interactive) {
       return;
     }
-    if (!isVisible(element)) {
+    const isHiddenFileInput = tag === "input" && inputType === "file";
+    if (!isHiddenFileInput && !isVisible(element)) {
       return;
     }
 
@@ -277,14 +287,16 @@ export function observe(
       }
     }
 
-    if (!isInteractiveElement(element, tag)) {
+    if (!interactive) {
       return;
     }
 
-    const inputType = tag === "input" ? inputTypeOf(element) : null;
-    const role = roleOf(element, tag, inputType);
+    const role = roleOf(element, tag, inputType, explicitRole);
     candidates.push({
       element,
+      tag,
+      inputType,
+      role,
       inModal: isInsideOpenModal(element),
       inViewport: isElementInViewport(element, view),
       isFormField: isFormField(element, tag, role, inputType),
@@ -297,7 +309,7 @@ export function observe(
 
   selected.forEach((candidate, index) => {
     const id = index + 1;
-    elements.push(buildPageElement(candidate.element, id, candidate.inViewport));
+    elements.push(buildPageElement(candidate, id));
     mapEntries.push([id, candidate.element]);
   });
 
@@ -323,7 +335,11 @@ export function observe(
   };
 }
 
-function forEachElement(doc: Document, visit: (element: Element) => void): void {
+/** Shared DOM + open shadow-root DFS walker; return `false` from visit to stop early. */
+function walkElements(
+  root: ParentNode,
+  visit: (element: Element) => boolean | void,
+): void {
   const stack: Element[] = [];
   const pushChildren = (parent: ParentNode): void => {
     const children = parent.children;
@@ -331,11 +347,13 @@ function forEachElement(doc: Document, visit: (element: Element) => void): void 
       stack.push(children[index] as Element);
     }
   };
-  pushChildren(doc);
+  pushChildren(root);
+  const rootShadow = (root as Element).shadowRoot;
+  if (rootShadow) pushChildren(rootShadow);
   while (stack.length > 0) {
     const element = stack.pop();
-    if (!element || element.hasAttribute(DEBUG_ATTRIBUTE)) continue;
-    visit(element);
+    if (!element || element.hasAttribute(OBSERVER_ATTRIBUTE)) continue;
+    if (visit(element) === false) return;
     // Push light children first so open shadow-root content is visited first.
     pushChildren(element);
     if (element.shadowRoot) pushChildren(element.shadowRoot);
@@ -345,7 +363,9 @@ function forEachElement(doc: Document, visit: (element: Element) => void): void 
 function composedParent(element: Element): Element | null {
   if (element.parentElement) return element.parentElement;
   const parent = element.parentNode;
-  if (parent instanceof ShadowRoot) return parent.host;
+  if (typeof ShadowRoot !== "undefined" && parent instanceof ShadowRoot) {
+    return parent.host;
+  }
   return null;
 }
 
@@ -362,38 +382,36 @@ function isAriaHiddenOrInert(element: Element): boolean {
   return false;
 }
 
-function computeElementVisibility(element: Element): boolean {
+/**
+ * Shared visibility check: hidden/inert subtrees, display:none, own
+ * visibility/collapse, zero opacity (including ancestors), and optional layout box.
+ */
+function isElementVisible(element: Element, requireLayout = true): boolean {
   if (isAriaHiddenOrInert(element)) return false;
-  const view = element.ownerDocument.defaultView;
+  const view = element.ownerDocument?.defaultView;
   if (!view) return false;
-  const style = view.getComputedStyle(element);
-  if (
-    style.display === "none" ||
-    style.visibility === "hidden" ||
-    style.visibility === "collapse" ||
-    style.opacity === "0"
-  ) {
-    return false;
+  for (let node: Element | null = element; node; node = composedParent(node)) {
+    const style = view.getComputedStyle(node);
+    if (
+      style.display === "none" ||
+      Number.parseFloat(style.opacity) === 0
+    ) {
+      return false;
+    }
+    if (
+      node === element &&
+      (style.visibility === "hidden" || style.visibility === "collapse")
+    ) {
+      return false;
+    }
   }
+  if (!requireLayout) return true;
   const rects = element.getClientRects();
   for (let index = 0; index < rects.length; index += 1) {
     const rect = rects[index];
     if (rect.width > 0 && rect.height > 0) return true;
   }
   return false;
-}
-
-function isTextContainerVisible(element: Element): boolean {
-  if (isAriaHiddenOrInert(element)) return false;
-  const view = element.ownerDocument.defaultView;
-  if (!view) return false;
-  const style = view.getComputedStyle(element);
-  return (
-    style.display !== "none" &&
-    style.visibility !== "hidden" &&
-    style.visibility !== "collapse" &&
-    style.opacity !== "0"
-  );
 }
 
 function firstRoleToken(element: Element): string {
@@ -412,10 +430,10 @@ function roleOf(
   element: Element,
   tag: string,
   inputType: string | null,
+  explicitRole: string,
 ): string {
-  const explicit = firstRoleToken(element);
-  if (explicit && explicit !== "none" && explicit !== "presentation") {
-    return explicit;
+  if (explicitRole && explicitRole !== "none" && explicitRole !== "presentation") {
+    return explicitRole;
   }
   if (tag === "a" || tag === "area") {
     return element.hasAttribute("href") ? "link" : "generic";
@@ -459,8 +477,13 @@ function isContentEditableHost(element: Element): boolean {
   return value === "" || value === "true" || value === "plaintext-only";
 }
 
-function isInteractiveElement(element: Element, tag: string): boolean {
-  if (tag === "input") return inputTypeOf(element) !== "hidden";
+function isInteractiveElement(
+  element: Element,
+  tag: string,
+  inputType: string | null,
+  explicitRole: string,
+): boolean {
+  if (tag === "input") return inputType !== "hidden";
   if (
     tag === "textarea" ||
     tag === "select" ||
@@ -473,8 +496,7 @@ function isInteractiveElement(element: Element, tag: string): boolean {
     return true;
   }
   if (isContentEditableHost(element)) return true;
-  const explicit = firstRoleToken(element);
-  return explicit.length > 0 && INTERACTIVE_ROLES.has(explicit);
+  return explicitRole.length > 0 && INTERACTIVE_ROLES.has(explicitRole);
 }
 
 function isFormField(
@@ -525,19 +547,15 @@ function isElementInViewport(element: Element, view: Window | null): boolean {
 }
 
 function visibleText(element: Element): string {
-  return normalizeWhitespace(
-    element instanceof HTMLElement ? element.innerText : element.textContent ?? "",
-  );
+  const text =
+    typeof HTMLElement !== "undefined" && element instanceof HTMLElement
+      ? element.innerText
+      : element.textContent ?? "";
+  return normalizeWhitespace(text);
 }
 
-function buildPageElement(
-  element: Element,
-  id: number,
-  inViewport: boolean,
-): PageElement {
-  const tag = element.localName.toLowerCase();
-  const inputType = tag === "input" ? inputTypeOf(element) : null;
-  const role = roleOf(element, tag, inputType);
+function buildPageElement(candidate: CandidateMeta, id: number): PageElement {
+  const { element, tag, inputType, role, inViewport } = candidate;
   const baseLabel = elementBaseLabel(element, tag, inputType, role);
   const checkable = isCheckable(tag, inputType, role);
   const legend = checkable ? fieldsetLegendFor(element) : "";
@@ -579,7 +597,8 @@ function isCheckable(
 
 function rootOf(element: Element): Document | ShadowRoot {
   const root = element.getRootNode();
-  if (root instanceof ShadowRoot || root instanceof Document) return root;
+  if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot) return root;
+  if (typeof Document !== "undefined" && root instanceof Document) return root;
   return element.ownerDocument;
 }
 
@@ -600,28 +619,55 @@ function ariaLabelledByText(element: Element): string {
   return parts.join(" ");
 }
 
+function labelText(label: Element): string {
+  if (!isElementVisible(label, false)) return "";
+  const parts: string[] = [];
+  const visit = (node: Node): void => {
+    if (node.nodeType === NODE_TEXT) {
+      const text = normalizeWhitespace(node.nodeValue ?? "");
+      if (text) parts.push(text);
+      return;
+    }
+    if (node.nodeType !== NODE_ELEMENT) return;
+    const element = node as Element;
+    if (
+      SKIP_TEXT_TAGS.has(element.localName.toLowerCase()) ||
+      element.hasAttribute(OBSERVER_ATTRIBUTE)
+    ) {
+      return;
+    }
+    if (!isElementVisible(element, false)) return;
+    for (let child = element.firstChild; child; child = child.nextSibling) {
+      visit(child);
+    }
+  };
+  for (let child = label.firstChild; child; child = child.nextSibling) {
+    visit(child);
+  }
+  return normalizeWhitespace(parts.join(" "));
+}
+
 function labelTextFor(element: Element): string {
   const nativeLabels = (element as HTMLInputElement).labels;
   if (nativeLabels) {
     for (const label of Array.from(nativeLabels)) {
-      const text = visibleText(label);
+      const text = labelText(label);
       if (text) return text;
     }
   }
   for (let node = composedParent(element); node; node = composedParent(node)) {
     if (node.localName === "label") {
-      const text = visibleText(node);
+      const text = labelText(node);
       if (text) return text;
     }
   }
   const id = element.getAttribute("id");
   if (id) {
     const root = rootOf(element);
-    for (const label of Array.from(root.querySelectorAll("label[for]"))) {
-      if (label.getAttribute("for") === id) {
-        const text = visibleText(label);
-        if (text) return text;
-      }
+    const labels = root.querySelectorAll(`label[for="${CSS.escape(id)}"]`);
+    for (const label of Array.from(labels)) {
+      const text = labelText(label);
+      if (text) return text;
     }
   }
   return "";
@@ -640,31 +686,18 @@ function fieldsetLegendFor(element: Element): string {
   return "";
 }
 
-function childImageAlt(element: Element): string {
+function childImageAlt(element: Element, inputType: string | null): string {
   const tag = element.localName.toLowerCase();
-  if (tag === "input" && inputTypeOf(element) === "image") {
+  if (tag === "input" && inputType === "image") {
     return normalizeWhitespace(element.getAttribute("alt") ?? "");
   }
-  const stack: Element[] = [];
-  const pushChildren = (parent: ParentNode): void => {
-    const children = parent.children;
-    for (let index = children.length - 1; index >= 0; index -= 1) {
-      stack.push(children[index] as Element);
-    }
-  };
-  pushChildren(element);
-  if (element.shadowRoot) pushChildren(element.shadowRoot);
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || node.hasAttribute(DEBUG_ATTRIBUTE)) continue;
-    if (node.localName === "img") {
-      const alt = normalizeWhitespace(node.getAttribute("alt") ?? "");
-      if (alt) return alt;
-    }
-    pushChildren(node);
-    if (node.shadowRoot) pushChildren(node.shadowRoot);
-  }
-  return "";
+  let alt = "";
+  walkElements(element, (node) => {
+    if (node.localName.toLowerCase() !== "img") return;
+    alt = normalizeWhitespace(node.getAttribute("alt") ?? "");
+    if (alt) return false;
+  });
+  return alt;
 }
 
 function buttonValueOf(element: Element, tag: string, inputType: string | null): string {
@@ -700,10 +733,18 @@ function elementBaseLabel(
     placeholder: element.getAttribute("placeholder") ?? "",
     title: element.getAttribute("title") ?? "",
     text: textLabelable ? visibleText(element) : "",
-    imgAlt: childImageAlt(element),
+    imgAlt: childImageAlt(element, inputType),
     buttonValue: buttonValueOf(element, tag, inputType),
     name: element.getAttribute("name") ?? "",
   });
+}
+
+function optionLabel(option: HTMLOptionElement): string {
+  for (const candidate of [option.label, option.textContent, option.getAttribute("value")]) {
+    const text = normalizeWhitespace(candidate ?? "");
+    if (text) return text;
+  }
+  return "";
 }
 
 function readOptions(
@@ -713,21 +754,31 @@ function readOptions(
   if (tag !== "select") {
     return { options: null, options_truncated: false };
   }
-  const raw = Array.from((element as HTMLSelectElement).options).map((option) =>
-    normalizeWhitespace(
-      option.label || option.textContent || option.getAttribute("value") || "",
-    ),
-  );
-  return capOptions(raw);
+  return capOptions(Array.from((element as HTMLSelectElement).options).map(optionLabel));
 }
 
 // Conservative pre-Ticket-05 guard: over-filtering values is safe, leaking a
 // password/OTP/card value is not. Ticket 05 replaces this with full sticky
 // sensitive classification; keep "pin code"/"pincode" out of password matching.
-const OBVIOUS_SENSITIVE_AUTOCOMPLETE =
-  /(?:^|\s)(?:current-password|new-password|one-time-code|cc-[a-z0-9-]+)(?:\s|$)/i;
-const OBVIOUS_SENSITIVE_TEXT =
-  /\b(password|passcode|passwd|pwd|(?:[mt]?pin)(?![\s-]*code)|otp|one[- ]time (?:password|code)|verification code|2fa|cvv|cvc|expiry|card (?:number|no)|name on card|upi pin)\b/i;
+function tokenizeSensitiveWords(value: string): string[] {
+  return value
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/** Pure sensitive-word classifier from docs/safety.md (splits camelCase, `_`, `-`). */
+export function isSensitiveValueText(value: string): boolean {
+  const normalized = ` ${tokenizeSensitiveWords(value).join(" ")} `;
+  const withoutPinCode = normalized.replace(/\bpin code\b/g, " ");
+  return (
+    /\b(?:password|passcode|passwd|pwd|mpin|tpin|pin)\b/.test(withoutPinCode) ||
+    /\b(?:otp|one time (?:password|code)|verification code|2fa)\b/.test(normalized) ||
+    /\b(?:card (?:number|no)|cvv|cvc|expiry|name on card|upi pin)\b/.test(normalized)
+  );
+}
 
 function shouldSkipValueRead(
   element: Element,
@@ -735,18 +786,26 @@ function shouldSkipValueRead(
   inputType: string | null,
   label: string,
 ): boolean {
-  if (tag !== "input" && tag !== "textarea") return false;
+  if (tag !== "input" && tag !== "textarea" && tag !== "select") return false;
   if (tag === "input" && inputType === "password") return true;
-  const autocomplete = element.getAttribute("autocomplete") ?? "";
-  if (OBVIOUS_SENSITIVE_AUTOCOMPLETE.test(autocomplete)) return true;
-  const descriptor = [
-    element.getAttribute("name") ?? "",
-    element.getAttribute("id") ?? "",
-    element.getAttribute("placeholder") ?? "",
-    element.getAttribute("aria-label") ?? "",
+  const autocompleteTokens = (element.getAttribute("autocomplete") ?? "")
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (
+    autocompleteTokens.some(
+      (token) => token.startsWith("cc-") || isSensitiveValueText(token),
+    )
+  ) {
+    return true;
+  }
+  return [
+    element.getAttribute("name"),
+    element.getAttribute("id"),
+    element.getAttribute("placeholder"),
+    element.getAttribute("aria-label"),
     label,
-  ].join(" ");
-  return OBVIOUS_SENSITIVE_TEXT.test(descriptor);
+  ].some((descriptor) => descriptor !== null && isSensitiveValueText(descriptor));
 }
 
 function readValue(
@@ -765,12 +824,9 @@ function readValue(
     return truncateText((element as HTMLTextAreaElement).value, MAX_VALUE_LENGTH);
   }
   if (tag === "select") {
+    if (shouldSkipValueRead(element, tag, inputType, label)) return null;
     const selected = Array.from((element as HTMLSelectElement).selectedOptions)
-      .map((option) =>
-        normalizeWhitespace(
-          option.label || option.textContent || option.getAttribute("value") || "",
-        ),
-      )
+      .map(optionLabel)
       .filter((value) => value.length > 0);
     return truncateText(selected.join(", "), MAX_VALUE_LENGTH);
   }
@@ -846,7 +902,7 @@ function collectPageText(doc: Document): string {
 
   const visit = (node: Node): void => {
     if (collected >= MAX_TEXT_COLLECT_LENGTH) return;
-    if (node.nodeType === Node.TEXT_NODE) {
+    if (node.nodeType === NODE_TEXT) {
       const text = normalizeWhitespace(node.nodeValue ?? "");
       if (text) {
         parts.push(text);
@@ -854,19 +910,19 @@ function collectPageText(doc: Document): string {
       }
       return;
     }
-    const isElement = node.nodeType === Node.ELEMENT_NODE;
+    const isElement = node.nodeType === NODE_ELEMENT;
     const isContainer =
       isElement ||
-      node.nodeType === Node.DOCUMENT_NODE ||
-      node.nodeType === Node.DOCUMENT_FRAGMENT_NODE;
+      node.nodeType === NODE_DOCUMENT ||
+      node.nodeType === NODE_DOCUMENT_FRAGMENT;
     if (!isContainer) return;
     if (isElement) {
       const element = node as Element;
       const tag = element.localName.toLowerCase();
-      if (SKIP_TEXT_TAGS.has(tag) || element.hasAttribute(DEBUG_ATTRIBUTE)) {
+      if (SKIP_TEXT_TAGS.has(tag) || element.hasAttribute(OBSERVER_ATTRIBUTE)) {
         return;
       }
-      if (!isTextContainerVisible(element)) return;
+      if (!isElementVisible(element, false)) return;
       if (element.shadowRoot) visit(element.shadowRoot);
     }
     for (let child = node.firstChild; child; child = child.nextSibling) {

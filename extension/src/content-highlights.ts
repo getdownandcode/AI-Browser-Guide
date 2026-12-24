@@ -7,14 +7,13 @@ import { OBSERVER_ATTRIBUTE } from "./core/page-observer";
 import type { PageElement } from "./core/messages";
 
 interface HighlightEntry {
-  id: number;
   element: WeakRef<Element>;
   box: HTMLDivElement;
 }
 
 let cleanupActive: (() => void) | null = null;
 
-export function clearDebugHighlights(): void {
+function clearDebugHighlights(): void {
   cleanupActive?.();
   cleanupActive = null;
 }
@@ -75,7 +74,7 @@ export function highlightObservedElements(
     badge.textContent = String(item.id);
     box.append(badge);
     layer.append(box);
-    entries.push({ id: item.id, element: new WeakRef(element), box });
+    entries.push({ element: new WeakRef(element), box });
   }
 
   const render = (): void => {

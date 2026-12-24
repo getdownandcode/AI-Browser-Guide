@@ -13,7 +13,9 @@ import {
   chooseLabel,
   createElementMap,
   createSnapshotId,
+  isSensitiveValueText,
   normalizeWhitespace,
+  observe,
   rankCandidates,
   stripUrlQueryAndFragment,
   truncateText,
@@ -553,4 +555,195 @@ test("element map and snapshot ids are rebuilt fresh for each snapshot", () => {
   const idB = createSnapshotId();
   assert.ok(idA.length > 0);
   assert.notEqual(idA, idB);
+});
+
+test("isSensitiveValueText tokenizes camelCase, underscores, and hyphens", () => {
+  const sensitive = [
+    "user_password",
+    "userPassword",
+    "user-password",
+    "login_otp",
+    "card_number",
+    "cardNumber",
+    "upi_pin",
+    "m_pin",
+    "one-time-code",
+  ];
+  for (const value of sensitive) {
+    assert.equal(isSensitiveValueText(value), true, `expected sensitive: ${value}`);
+  }
+  const safe = ["pin code", "pincode", "pin_code", "pin-code", "PIN code"];
+  for (const value of safe) {
+    assert.equal(isSensitiveValueText(value), false, `expected non-sensitive: ${value}`);
+  }
+});
+
+const TEST_RECT = { width: 48, height: 24, top: 8, left: 8, right: 56, bottom: 32 };
+const ZERO_RECT = { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+
+class FakeElement {
+  constructor(tag, options = {}) {
+    this.nodeType = 1;
+    this.localName = tag;
+    this.attributes = { ...(options.attrs ?? {}) };
+    this.textContent = options.text ?? null;
+    this.style = {
+      display: options.display ?? "block",
+      visibility: "visible",
+      opacity: options.opacity ?? "1",
+    };
+    this.rect = options.rect === undefined ? TEST_RECT : options.rect;
+    this.type = options.type;
+    this.value = options.value;
+    this.open = options.open ?? false;
+    this.options = options.options;
+    this.selectedOptions = options.selectedOptions;
+    this.labels = options.labels;
+    this.children = [];
+    this.parentElement = null;
+    this.parentNode = null;
+    this.ownerDocument = null;
+    this.shadowRoot = null;
+    this.firstChild = null;
+    this.nextSibling = null;
+  }
+
+  getAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name)
+      ? this.attributes[name]
+      : null;
+  }
+
+  hasAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name);
+  }
+
+  getClientRects() {
+    return this.rect && this.rect.width > 0 && this.rect.height > 0 ? [this.rect] : [];
+  }
+
+  getBoundingClientRect() {
+    return this.rect ?? ZERO_RECT;
+  }
+
+  matches() {
+    return false;
+  }
+
+  getRootNode() {
+    return this.ownerDocument;
+  }
+
+  querySelectorAll() {
+    return [];
+  }
+}
+
+function createFakeDocument() {
+  return {
+    nodeType: 9,
+    URL: "https://example.com/form?x=1#frag",
+    title: "Fake page",
+    children: [],
+    firstChild: null,
+    documentElement: { clientWidth: 1024, clientHeight: 768 },
+    defaultView: {
+      innerWidth: 1024,
+      innerHeight: 768,
+      getComputedStyle: (element) => ({
+        display: element.style.display,
+        visibility: element.style.visibility,
+        opacity: element.style.opacity,
+      }),
+    },
+  };
+}
+
+function makeElement(doc, tag, options = {}) {
+  const element = new FakeElement(tag, options);
+  element.ownerDocument = doc;
+  return element;
+}
+
+function append(parent, child) {
+  child.ownerDocument = parent.nodeType === 9 ? parent : parent.ownerDocument;
+  child.parentNode = parent;
+  child.parentElement = parent.nodeType === 1 ? parent : null;
+  parent.children.push(child);
+  if (parent.firstChild === null) {
+    parent.firstChild = child;
+  } else {
+    parent.children[parent.children.length - 2].nextSibling = child;
+  }
+  return child;
+}
+
+test("observe lists hidden file inputs, skips ancestor opacity 0, and reports omitted_count", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  const dialog = append(body, makeElement(doc, "dialog", { open: true }));
+  const fileInput = append(
+    dialog,
+    makeElement(doc, "input", {
+      type: "file",
+      attrs: { "aria-label": "Resume upload" },
+      display: "none",
+      rect: ZERO_RECT,
+    }),
+  );
+  for (let index = 1; index <= 150; index += 1) {
+    append(body, makeElement(doc, "button", { text: `Button ${index}` }));
+  }
+  const faded = append(body, makeElement(doc, "div", { opacity: "0" }));
+  append(faded, makeElement(doc, "button", { text: "Hidden opacity button" }));
+
+  const result = observe(doc, { snapshotId: "s1" });
+  const state = result.pageState;
+  assert.equal(state.snapshot_id, "s1");
+  assert.equal(state.url, "https://example.com/form");
+  assert.equal(state.title, "Fake page");
+  assert.equal(state.elements.length, 150);
+  assert.equal(state.omitted_count, 1);
+  assert.equal(state.elements[0].label, "Resume upload");
+  assert.equal(state.elements[0].tag, "input");
+  assert.equal(state.elements[0].input_type, "file");
+  assert.equal(state.elements[0].in_viewport, false);
+  assert.equal(state.elements[0].value, null);
+  assert.equal(result.elementMap.get(1)?.deref(), fileInput);
+  assert.equal(
+    state.elements.some((element) => element.label === "Hidden opacity button"),
+    false,
+  );
+});
+
+test("observe guards sensitive select values and keeps blank options", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  const blankOption = {
+    label: "",
+    textContent: "",
+    getAttribute: () => null,
+  };
+  const upiOption = {
+    label: "UPI",
+    textContent: "UPI",
+    getAttribute: (name) => (name === "value" ? "UPI" : null),
+  };
+  append(
+    body,
+    makeElement(doc, "select", {
+      attrs: { "aria-label": "UPI PIN" },
+      options: [blankOption, upiOption],
+      selectedOptions: [upiOption],
+    }),
+  );
+
+  const state = observe(doc, { snapshotId: "s1" }).pageState;
+  assert.equal(state.elements.length, 1);
+  assert.equal(state.elements[0].label, "UPI PIN");
+  assert.equal(state.elements[0].tag, "select");
+  assert.equal(state.elements[0].value, null);
+  assert.equal(state.elements[0].filled, false);
+  assert.deepEqual(state.elements[0].options, ["", "UPI"]);
+  assert.equal(state.elements[0].options_truncated, false);
 });
