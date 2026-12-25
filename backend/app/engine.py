@@ -221,8 +221,10 @@ class AgentEngine:
             None,
         )
         target_label = target.label if target is not None else None
-        # Never persist typed values targeting sensitive controls.
-        value_used = None if (target is not None and target.sensitive is not None) else action.value
+        is_sensitive_target = target is not None and target.sensitive is not None
+        # Never persist or return typed values targeting sensitive controls.
+        stored_action = action.model_copy(update={"value": None}) if is_sensitive_target else action
+        value_used = None if is_sensitive_target else stored_action.value
 
         with psycopg.connect(self._database_url) as conn:
             with conn.cursor() as cur:
@@ -239,7 +241,7 @@ class AgentEngine:
                     WHERE request_id = %s AND task_id = %s
                     """,
                     (
-                        json.dumps(action.model_dump(mode="json")),
+                        json.dumps(stored_action.model_dump(mode="json")),
                         usage.model_used,
                         target_label,
                         value_used,
@@ -252,7 +254,7 @@ class AgentEngine:
                 )
             conn.commit()
 
-        return StepResponse(step=reservation.step, action=action)
+        return StepResponse(step=reservation.step, action=stored_action)
 
     def end_task(self, task_id: UUID, request: EndTaskRequest) -> None:
         with psycopg.connect(self._database_url) as conn:
@@ -264,8 +266,8 @@ class AgentEngine:
                 row = cur.fetchone()
                 if row is None:
                     raise TaskNotFoundError(f"task {task_id} not found")
-                _update_previous(cur, task_id, request.previous)
                 if row[0] not in TERMINAL_STATUSES:
+                    _update_previous(cur, task_id, request.previous)
                     cur.execute(
                         """
                         UPDATE tasks

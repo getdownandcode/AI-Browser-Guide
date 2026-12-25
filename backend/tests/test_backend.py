@@ -235,10 +235,23 @@ def test_replay_calls_llm_only_once_and_previous_plus_end_are_persisted(
     assert ended_first[0] == "done" and ended_first[1] is not None
     assert step_outcome == (True, None, True, "From", "Mysuru")
 
-    assert client.post(f"/tasks/{task_id}/end", json={"status": "failed", "failure_reason": "model_error"}, headers=VALID_HEADERS).json() == {"ok": True}
+    assert client.post(
+        f"/tasks/{task_id}/end",
+        json={
+            "status": "failed",
+            "failure_reason": "model_error",
+            "previous": {"step": 1, "success": False, "error": "timeout", "state_changed": False},
+        },
+        headers=VALID_HEADERS,
+    ).json() == {"ok": True}
     with psycopg.connect(db_url) as conn:
         ended_second = conn.execute("SELECT status, ended_at FROM tasks WHERE id = %s", (task_id,)).fetchone()
+        step_outcome_after = conn.execute(
+            "SELECT success, error, state_changed, target_label, value_used FROM steps WHERE task_id = %s AND step = 1",
+            (task_id,),
+        ).fetchone()
     assert ended_second == ended_first
+    assert step_outcome_after == step_outcome
 
     # /step after /end returns 409 Conflict.
     assert client.post(
@@ -297,11 +310,19 @@ def test_history_passes_last_8_steps_without_element_ids_and_masks_sensitive_val
     sens_client, _ = _make_client(db_url, sens_provider)
     sens_task = UUID(sens_client.post("/tasks", json={"goal": "Secret check", "mode": "guide"}, headers=VALID_HEADERS).json()["task_id"])
     created_tasks.append(sens_task)
-    assert sens_client.post(
+    import json
+
+    sens_resp = sens_client.post(
         f"/tasks/{sens_task}/step",
         json={"request_id": str(uuid4()), "mode": "guide", "page": _sample_page(snapshot_id="s-sens", sensitive="password")},
         headers=VALID_HEADERS,
-    ).status_code == 200
+    )
+    assert sens_resp.status_code == 200
+    assert sens_resp.json()["action"]["value"] is None
     with psycopg.connect(db_url) as conn:
-        value_used = conn.execute("SELECT value_used FROM steps WHERE task_id = %s", (sens_task,)).fetchone()[0]
+        value_used, stored_action = conn.execute(
+            "SELECT value_used, action FROM steps WHERE task_id = %s", (sens_task,)
+        ).fetchone()
     assert value_used is None
+    assert stored_action["value"] is None
+    assert "secret-123" not in json.dumps(stored_action)
