@@ -5,6 +5,7 @@ description = "Local FastAPI + Postgres backend for AI Browser Guide."
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
+    "google-genai>=3.8.0",
     "httpx>=0.28",
     "psycopg[binary]>=3.2",
     "pydantic>=2.9",

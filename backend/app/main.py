@@ -8,13 +8,8 @@ from fastapi.responses import JSONResponse
 
 from app.config import Settings, load_settings
 from app.engine import AgentEngine, ConflictError, ModelOutputError, TaskNotFoundError
-from app.llm import FakeLLMProvider, LLMProvider
-from app.providers import (
-    FallbackLLMRouter,
-    OpenRouterProvider,
-    RateLimitExhaustedError,
-    parse_fallback_chain,
-)
+from app.llm import LLMProvider
+from app.providers import RateLimitExhaustedError, build_provider_router
 from app.models import (
     CreateTaskRequest,
     CreateTaskResponse,
@@ -36,27 +31,7 @@ def create_app(
     llm_provider: LLMProvider | None = None,
 ) -> FastAPI:
     resolved_settings = settings or load_settings()
-    if llm_provider is not None:
-        provider = llm_provider
-    elif resolved_settings.llm_provider == "fake":
-        provider = FakeLLMProvider()
-    elif resolved_settings.llm_provider == "openrouter":
-        def _build_provider(name: str, model: str) -> LLMProvider | None:
-            if name == "openrouter" and resolved_settings.openrouter_api_key:
-                return OpenRouterProvider(resolved_settings.openrouter_api_key, model)
-            # Groq and Gemini adapters land in Ticket 11; skip until then.
-            return None
-
-        provider = FallbackLLMRouter(
-            primary=("openrouter", resolved_settings.llm_model),
-            fallbacks=parse_fallback_chain(resolved_settings.llm_fallbacks),
-            provider_factory=_build_provider,
-        )
-    else:
-        raise RuntimeError(
-            f"LLM_PROVIDER={resolved_settings.llm_provider!r} is not implemented yet "
-            "(Ticket 10 supports 'openrouter' and 'fake'; Groq/Gemini land in Ticket 11)."
-        )
+    provider = llm_provider if llm_provider is not None else build_provider_router(resolved_settings)
 
     engine = AgentEngine(resolved_settings.database_url, provider)
     app = FastAPI(title="AI Browser Guide Backend", version="0.1.0")
