@@ -10,7 +10,10 @@ import type {
   WorkerToContentMessage,
   WorkerToPanelMessage,
 } from "./core/messages";
-import { sameConfirmBinding, verifyFocusedConfirm } from "./core/confirm";
+import {
+  confirmFocusIsCurrent, noteConfirmFocus, sameConfirmBinding, verifyFocusedConfirm,
+  type ConfirmFocusObservation, type ConfirmFocusScope,
+} from "./core/confirm";
 import {
   isAction,
   isTrustedExtensionSender,
@@ -46,6 +49,8 @@ let activeFetchAbort: AbortController | null = null;
 let activeNavigationWait: AbortController | null = null;
 let creatingRunId: RunId | null = null;
 let focusEventSequence = 0;
+// Transient: worker restart always clears the pending confirmation.
+let confirmFocus: ConfirmFocusScope | null = null;
 // Only a genuine Guide step accepts page signals; GUIDE also renders Do warnings.
 let activeGuide: { runId: RunId; tabId: number; snapshotId: string } | null = null;
 let loadedFromSession = false;
@@ -146,8 +151,26 @@ async function sendEndTask(
 
 async function dispatch(event: TaskEvent): Promise<StateUpdatedMessage> {
   await recoverOnStartup();
-  const { nextState, effects } = reduceTask(currentState, event);
+  // A raw browser focus event may invalidate an already-returned live check
+  // while this dispatch was awaiting startup/another event.
+  if (event.type === "CONFIRM_TARGET_CHECKED" && !confirmFocusIsCurrent(confirmFocus, event.binding)) {
+    return toPanelMessage(currentState);
+  }
+  let { nextState, effects } = reduceTask(currentState, event);
+  // If a loss arrived while the safety-stop dispatch itself was queued, the
+  // first scoped event may have found no pending binding yet. Discard it here
+  // before displaying a confirmation that can no longer be approved.
+  if (event.type === "SAFETY_STOP" && event.pending_confirm && nextState.pending_confirm &&
+      sameConfirmBinding(event.pending_confirm, nextState.pending_confirm) &&
+      !confirmFocusIsCurrent(confirmFocus, nextState.pending_confirm) && nextState.tab_id !== null) {
+    ({ nextState, effects } = reduceTask(nextState, {
+      type: "CONFIRM_FOCUS_LOST", binding: nextState.pending_confirm, tab_id: nextState.tab_id,
+    }));
+    void refreshBrowserFocus();
+  }
   currentState = nextState;
+  if (confirmFocus && (nextState.run_id !== confirmFocus.binding.run_id ||
+      (nextState.status === "waiting_user" && !nextState.pending_confirm))) confirmFocus = null;
 
   for (const effect of effects) {
     await runEffect(effect, nextState.run_id);
@@ -294,6 +317,7 @@ async function verifyConfirmEffect(tabId: number, binding: ConfirmBinding): Prom
   const current = (): boolean =>
     currentState.tab_id === tabId && currentState.run_id === binding.run_id &&
     currentState.status === "waiting_user" && currentState.reason === "safety" &&
+    confirmFocusIsCurrent(confirmFocus, binding) &&
     currentState.pending_confirm !== null && sameConfirmBinding(currentState.pending_confirm, binding);
   const readTab = async () => {
     const focusedId = await readFocusedTabId();
@@ -438,6 +462,20 @@ async function refreshBrowserFocus(): Promise<void> {
   await dispatch({ type: "TAB_SWITCHED", active_tab_id: activeTabId });
 }
 
+function observeConfirmFocus(observation: ConfirmFocusObservation): void {
+  const scope = confirmFocus;
+  if (!scope || scope.binding.run_id !== currentState.run_id || scope.tabId !== currentState.tab_id ||
+      scope.lost) return;
+  const next = noteConfirmFocus(scope, observation);
+  if (next === scope) return;
+  // Latch synchronously, before a latest-wins async focus query can coalesce
+  // A → B → A into just A. Never let the old live check approve this run.
+  confirmFocus = next;
+  void dispatch({
+    type: "CONFIRM_FOCUS_LOST", binding: scope.binding, tab_id: scope.tabId,
+  }).then(() => refreshBrowserFocus());
+}
+
 async function stepTabIsFocused(runId: RunId, tabId: number): Promise<boolean> {
   const activeTabId = await readFocusedTabId();
   if (isRunStale(runId)) return false;
@@ -570,6 +608,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   const snapshotId = `s-${runId}-${currentState.step + 1}`;
   const requestId = crypto.randomUUID();
   let pageState: PageState | null = null;
+  let pageWindowId: number | null = null;
   let staleDocument = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const fetched = await chrome.tabs.get(tabId).catch(() => null);
@@ -661,6 +700,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       continue;
     }
     pageState = observed;
+    pageWindowId = beforePost.windowId;
     break;
   }
   if (!pageState) {
@@ -769,7 +809,11 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   if (!await stepTabIsFocused(runId, tabId)) return;
   const needsWarning = check && safety?.status !== "clear";
   if (needsWarning && mode === "do") {
-    const binding = safety?.binding ?? null;
+    if (isRunStale(runId)) return;
+    const binding = pageWindowId !== null ? safety?.binding ?? null : null;
+    confirmFocus = binding && pageWindowId !== null
+      ? { binding, tabId, windowId: pageWindowId, lost: false }
+      : null;
     await dispatch({
       type: "SAFETY_STOP",
       run_id: runId,
@@ -910,11 +954,21 @@ async function handleTestObserve(
 }
 
 // Browser tab lifecycle listeners (registered synchronously for MV3 wakeups).
-chrome.tabs.onActivated.addListener(() => {
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  observeConfirmFocus({ type: "tab", tabId, windowId });
   void refreshBrowserFocus();
 });
 
-chrome.windows.onFocusChanged.addListener(() => {
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  observeConfirmFocus({ type: "window", windowId });
+  void refreshBrowserFocus();
+});
+
+chrome.windows.onRemoved.addListener((windowId) => {
+  if (confirmFocus?.windowId === windowId) {
+    observeConfirmFocus({ type: "window", windowId: chrome.windows.WINDOW_ID_NONE });
+  }
+  // Closing a focused window can restore another without a focus-change event.
   void refreshBrowserFocus();
 });
 

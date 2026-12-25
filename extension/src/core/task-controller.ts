@@ -88,6 +88,7 @@ export type TaskEvent =
   | { type: "USER_REPLY"; run_id: number; text: string }
   | { type: "CONFIRM"; run_id: number; decision: "approve" | "reject" }
   | { type: "CONFIRM_TARGET_CHECKED"; binding: ConfirmBinding; valid: boolean; tab_active: boolean }
+  | { type: "CONFIRM_FOCUS_LOST"; binding: ConfirmBinding; tab_id: number }
   | { type: "PAUSE" }
   | { type: "RESUME" }
   | { type: "STOP" }
@@ -455,6 +456,13 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           ...createOrRead(state, nextRunId),
         ],
       };
+    }
+
+    case "CONFIRM_FOCUS_LOST": {
+      if (state.status !== "waiting_user" || state.reason !== "safety" ||
+          state.tab_id !== event.tab_id || state.run_id !== event.binding.run_id ||
+          !state.pending_confirm || !sameConfirmBinding(state.pending_confirm, event.binding)) return noop(state);
+      return discardConfirm(state, true);
     }
 
     case "CONFIRM_TARGET_CHECKED": {

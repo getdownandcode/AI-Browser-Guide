@@ -4,9 +4,11 @@ import { isRestrictedUrl } from "../src/core/restricted-urls.ts";
 import { canReadTabDocument, resolveFocusedTabId } from "../src/core/tab-lifecycle.ts";
 import {
   confirmFingerprint,
+  confirmFocusIsCurrent,
   implicitSubmission,
   isConfirmTargetCurrent,
   isSubmitControl,
+  noteConfirmFocus,
   requiresConfirm,
   verifyFocusedConfirm,
 } from "../src/core/confirm.ts";
@@ -1883,6 +1885,59 @@ test("worker confirmation checks tab focus and URL after awaiting the live targe
   assert.equal(await verify(() => { tab = { active: true, url: binding.url + "#new" }; }), "stale");
   tab = { active: true, url: binding.url };
   assert.equal(await verify(() => { tab = null; }), "tab_closed");
+});
+
+test("an observed focus loss remains invalid across quick away-and-back, during or after live verification", async () => {
+  const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
+  const original = { binding, tabId: 90, windowId: 12, lost: false };
+  let scope = original;
+  const observe = (event) => { scope = noteConfirmFocus(scope, event); };
+  const current = () => confirmFocusIsCurrent(scope, binding);
+  const read = async () => ({ active: true, url: binding.url }); // async focus samples both see A
+  observe({ type: "tab", tabId: 99, windowId: 42 });
+  assert.equal(scope, original, "an activation in an unrelated background window is not a loss");
+  assert.equal(current(), true);
+
+  let finishCheck;
+  let startedCheck;
+  const started = new Promise<void>((resolve) => { startedCheck = resolve; });
+  const checking = verifyFocusedConfirm(binding, current, read, () => {
+    startedCheck();
+    return new Promise<boolean>((resolve) => { finishCheck = resolve; });
+  });
+  await started;
+  observe({ type: "tab", tabId: 91, windowId: 12 });
+  observe({ type: "tab", tabId: 90, windowId: 12 });
+  assert.equal(current(), false, "returning to the task tab cannot revive confirmation");
+  finishCheck(true);
+  assert.equal(await checking, "cancelled", "drop even a successful late reply");
+
+  scope = original;
+  assert.equal(await verifyFocusedConfirm(binding, current, read, async () => true), "valid");
+  observe({ type: "window", windowId: 42 });
+  observe({ type: "window", windowId: 12 });
+  assert.equal(current(), false, "the result dispatch must also check the latch");
+
+  const waiting = {
+    ...INITIAL_TASK_SESSION, status: "waiting_user" as const, reason: "safety" as const, run_id: 7,
+    tab_id: 90, mode: "do" as const, pending_confirm: binding, task_id: "t-confirm",
+    pending_action: { snapshot_id: "s7", action: "click" as const, element_id: 2 },
+  };
+  const loss = { type: "CONFIRM_FOCUS_LOST", binding, tab_id: 90 } as const;
+  const discarded = reduceTask(waiting, loss);
+  assert.equal(discarded.nextState.pending_confirm, null);
+  assert.equal(discarded.nextState.waiting_for_tab_focus, true);
+  assert.equal(discarded.effects.some((effect) => effect.type === "REQUEST_STEP"), false);
+  assert.deepEqual(reduceTask(discarded.nextState, {
+    type: "CONFIRM_TARGET_CHECKED", binding, valid: true, tab_active: true,
+  }).effects, []);
+  const resumed = reduceTask(discarded.nextState, { type: "TAB_SWITCHED", active_tab_id: 90 });
+  assert.ok(resumed.effects.some((effect) => effect.type === "REQUEST_STEP"));
+
+  const freshBinding = { ...binding, run_id: resumed.nextState.run_id, snapshot_id: "s9" };
+  const fresh = { ...waiting, run_id: freshBinding.run_id, pending_confirm: freshBinding };
+  assert.deepEqual(reduceTask(fresh, loss).effects, [], "old scoped focus loss cannot disturb a new binding");
+  assert.equal(confirmFocusIsCurrent({ ...original, binding: freshBinding }, freshBinding), true);
 });
 
 test("Stop race aborts in-flight fetch, drops late response, and emits no cursor effect", async () => {

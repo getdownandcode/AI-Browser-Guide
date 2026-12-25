@@ -63,6 +63,35 @@ export function sameConfirmBinding(a: ConfirmBinding, b: ConfirmBinding): boolea
     a.element_id === b.element_id && a.url === b.url && a.fingerprint === b.fingerprint;
 }
 
+export interface ConfirmFocusScope {
+  binding: ConfirmBinding;
+  tabId: number;
+  windowId: number;
+  lost: boolean;
+}
+
+export type ConfirmFocusObservation =
+  | { type: "tab"; tabId: number; windowId: number }
+  | { type: "window"; windowId: number };
+
+/** Focus loss is latched: a quick return must never revive the old approval. */
+export function noteConfirmFocus(
+  scope: ConfirmFocusScope, observation: ConfirmFocusObservation,
+): ConfirmFocusScope {
+  const left = observation.type === "window"
+    ? observation.windowId !== scope.windowId
+    : observation.windowId === scope.windowId
+      ? observation.tabId !== scope.tabId
+      : observation.tabId === scope.tabId;
+  return !scope.lost && left ? { ...scope, lost: true } : scope;
+}
+
+export function confirmFocusIsCurrent(
+  scope: ConfirmFocusScope | null, binding: ConfirmBinding,
+): boolean {
+  return scope !== null && !scope.lost && sameConfirmBinding(scope.binding, binding);
+}
+
 export function isConfirmTargetAvailable<T>(target: ConfirmTarget<T>): boolean {
   return target.connected && target.visible && target.enabled;
 }
