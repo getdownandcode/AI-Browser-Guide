@@ -1,5 +1,6 @@
 import type {
   Action,
+  Mode,
   ObserveDebugResult,
   PageState,
   PingResult,
@@ -14,54 +15,139 @@ import {
   validateMessageForRun,
 } from "./core/messages";
 import { isRestrictedUrl } from "./core/restricted-urls";
+import {
+  INITIAL_TASK_SESSION,
+  fetchStepWithRetry,
+  reduceTask,
+  type TaskEffect,
+  type TaskEvent,
+  type TaskSessionState,
+} from "./core/task-controller";
 
 // Match docs/edges.md silence threshold so a native alert/confirm cannot hang forever.
 const PING_TIMEOUT_MS = 10_000;
 const BACKEND_URL = "http://127.0.0.1:8000";
-const SESSION_STATE_KEY = "last_panel_state";
+const SESSION_STATE_KEY = "task_session_state";
 
 type PingAttempt = "pong" | "missing" | "timeout";
 type StateUpdatedMessage = Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>;
 
-const IDLE_STATE: StateUpdatedMessage = {
-  type: "STATE_UPDATED",
-  run_id: 0,
-  status: "idle",
-  reason: null,
-  pause_reason: null,
-  amber_warning: false,
-  message: null,
-  ui_log: [],
-  pending_confirm: null,
-  last_error: null,
-};
+// Service worker is the sole writer of storage.session; mirrors current run state in memory.
+let currentState: TaskSessionState = INITIAL_TASK_SESSION;
+let activeFetchAbort: AbortController | null = null;
+let loadedFromSession = false;
 
 // Clicking the toolbar icon opens the React side panel.
 chrome.sidePanel
   .setPanelBehavior({ openPanelOnActionClick: true })
   .catch((error) => console.error("Failed to set side panel behavior:", error));
 
-async function saveAndEmitState(state: StateUpdatedMessage): Promise<StateUpdatedMessage> {
-  await chrome.storage.session.set({ [SESSION_STATE_KEY]: state }).catch(() => {});
-  chrome.runtime.sendMessage(state).catch(() => {});
-  return state;
+function toPanelMessage(state: TaskSessionState): StateUpdatedMessage {
+  return {
+    type: "STATE_UPDATED",
+    run_id: state.run_id,
+    status: state.status,
+    reason: state.reason,
+    pause_reason: state.pause_reason,
+    amber_warning: state.amber_warning,
+    message: state.message,
+    ui_log: state.ui_log,
+    pending_confirm: state.pending_confirm,
+    last_error: state.last_error,
+  };
 }
 
-async function readSavedState(): Promise<StateUpdatedMessage> {
+async function ensureStateLoaded(): Promise<TaskSessionState> {
+  if (loadedFromSession) return currentState;
   const stored = await chrome.storage.session.get(SESSION_STATE_KEY).catch(() => ({}));
   const raw = (stored as Record<string, unknown>)[SESSION_STATE_KEY];
-  const validated = validateMessage(raw);
-  if (validated.ok && validated.message.type === "STATE_UPDATED") {
-    return validated.message;
+  if (
+    typeof raw === "object" &&
+    raw !== null &&
+    typeof (raw as Partial<TaskSessionState>).run_id === "number" &&
+    typeof (raw as Partial<TaskSessionState>).status === "string"
+  ) {
+    currentState = { ...INITIAL_TASK_SESSION, ...(raw as Partial<TaskSessionState>) };
   }
-  return IDLE_STATE;
+  loadedFromSession = true;
+  return currentState;
 }
 
-/**
- * Check the tab's content script connection. A missing PONG triggers exactly one
- * executeScript injection (for tabs that were already open before install/reload),
- * then a single PING retry.
- */
+async function persistSession(state: TaskSessionState): Promise<void> {
+  await chrome.storage.session.set({ [SESSION_STATE_KEY]: state }).catch(() => {});
+}
+
+function emitPanelState(state: TaskSessionState): void {
+  chrome.runtime.sendMessage(toPanelMessage(state)).catch(() => {});
+}
+
+function abortInFlightFetch(): void {
+  activeFetchAbort?.abort();
+  activeFetchAbort = null;
+}
+
+async function sendClearCursor(tabId: number | null, runId: RunId): Promise<void> {
+  if (tabId === null) return;
+  const message: WorkerToContentMessage = { type: "CLEAR_CURSOR", run_id: runId };
+  await chrome.tabs.sendMessage(tabId, message).catch(() => {});
+}
+
+async function sendEndTask(
+  taskId: string,
+  status: "done" | "failed" | "stopped",
+  failureReason: string | null,
+): Promise<void> {
+  await fetch(`${BACKEND_URL}/tasks/${encodeURIComponent(taskId)}/end`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      status,
+      failure_reason: failureReason,
+      previous: null,
+    }),
+  }).catch((error) => console.warn("Failed to call /end:", error));
+}
+
+async function dispatch(event: TaskEvent): Promise<StateUpdatedMessage> {
+  await ensureStateLoaded();
+  const { nextState, effects } = reduceTask(currentState, event);
+  currentState = nextState;
+
+  for (const effect of effects) {
+    await runEffect(effect);
+  }
+  return toPanelMessage(currentState);
+}
+
+async function runEffect(effect: TaskEffect): Promise<void> {
+  switch (effect.type) {
+    case "ABORT_FETCH":
+      abortInFlightFetch();
+      return;
+    case "CLEAR_CURSOR":
+      await sendClearCursor(currentState.tab_id, currentState.run_id);
+      return;
+    case "PERSIST":
+      await persistSession(currentState);
+      return;
+    case "EMIT_STATE":
+      emitPanelState(currentState);
+      return;
+    case "CREATE_TASK":
+      await handleCreateTaskEffect(effect.run_id, effect.goal, effect.mode);
+      return;
+    case "REQUEST_STEP":
+      await handleRequestStepEffect(effect.run_id, effect.mode);
+      return;
+    case "SHOW_GUIDE":
+      await handleShowGuideEffect(effect.run_id, effect.action, effect.amber_warning);
+      return;
+    case "END_TASK":
+      void sendEndTask(effect.task_id, effect.status, effect.failure_reason);
+      return;
+  }
+}
+
 async function pingTab(tab: chrome.tabs.Tab, runId: RunId): Promise<PingResult> {
   if (tab.id === undefined || isRestrictedUrl(tab.url)) {
     return "unsupported_page";
@@ -69,19 +155,12 @@ async function pingTab(tab: chrome.tabs.Tab, runId: RunId): Promise<PingResult> 
 
   const ping: WorkerToContentMessage = { type: "PING", run_id: runId };
   const firstAttempt = await pingContentScript(tab.id, ping);
-  if (firstAttempt === "pong") {
-    return "connected";
-  }
-  if (firstAttempt === "timeout") {
-    return "injection_failed";
-  }
+  if (firstAttempt === "pong") return "connected";
+  if (firstAttempt === "timeout") return "injection_failed";
 
-  // Re-check the tab URL before injecting in case it navigated to a restricted page mid-flight.
   try {
     const freshTab = await chrome.tabs.get(tab.id);
-    if (isRestrictedUrl(freshTab.url)) {
-      return "unsupported_page";
-    }
+    if (isRestrictedUrl(freshTab.url)) return "unsupported_page";
   } catch {
     return "unsupported_page";
   }
@@ -117,97 +196,15 @@ async function sendToTabWithTimeout<T>(
       .catch(() => mapResponse(undefined));
     return await Promise.race([request, timeoutPromise]);
   } finally {
-    if (timerId !== undefined) {
-      clearTimeout(timerId);
-    }
+    if (timerId !== undefined) clearTimeout(timerId);
   }
 }
 
-async function pingContentScript(
-  tabId: number,
-  ping: WorkerToContentMessage,
-): Promise<PingAttempt> {
+async function pingContentScript(tabId: number, ping: WorkerToContentMessage): Promise<PingAttempt> {
   return sendToTabWithTimeout<PingAttempt>(tabId, ping, "timeout", (response) => {
     const result = validateMessageForRun(response, ping.run_id);
     return result.ok && result.message.type === "PONG" ? "pong" : "missing";
   });
-}
-
-async function handleTestPing(runId: RunId): Promise<PingResult> {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab) {
-    return "unsupported_page";
-  }
-  return pingTab(tab, runId);
-}
-
-interface ObserveDebugReply {
-  result: ObserveDebugResult;
-  count: number;
-  omitted_count: number;
-}
-
-interface ObserveDebugCounts {
-  count: number;
-  omitted_count: number;
-}
-
-let debugObserveSequence = 0;
-
-async function requestTestObserve(
-  tabId: number,
-  runId: RunId,
-): Promise<ObserveDebugCounts | null> {
-  debugObserveSequence += 1;
-  const observeMessage: WorkerToContentMessage = {
-    type: "TEST_OBSERVE",
-    run_id: runId,
-    snapshot_id: `debug-${runId}-${debugObserveSequence}`,
-  };
-  return sendToTabWithTimeout<ObserveDebugCounts | null>(
-    tabId,
-    observeMessage,
-    null,
-    (response) => {
-      const validated = validateMessageForRun(response, runId);
-      if (!validated.ok || validated.message.type !== "TEST_OBSERVE_COUNT") {
-        return null;
-      }
-      return {
-        count: validated.message.count,
-        omitted_count: validated.message.omitted_count,
-      };
-    },
-  );
-}
-
-// TEMPORARY (Ticket 04): side-panel debug trigger reads + highlights the active tab.
-async function handleTestObserve(runId: RunId): Promise<ObserveDebugReply> {
-  const failed = (result: ObserveDebugResult): ObserveDebugReply => ({
-    result,
-    count: 0,
-    omitted_count: 0,
-  });
-
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || tab.id === undefined) {
-    return failed("unsupported_page");
-  }
-
-  const pingResult = await pingTab(tab, runId);
-  if (pingResult !== "connected") {
-    return failed(pingResult);
-  }
-
-  const counts = await requestTestObserve(tab.id, runId);
-  if (!counts) {
-    return failed("observe_failed");
-  }
-  return {
-    result: "connected",
-    count: counts.count,
-    omitted_count: counts.omitted_count,
-  };
 }
 
 async function observeTab(
@@ -223,9 +220,7 @@ async function observeTab(
   };
   return sendToTabWithTimeout<PageState | null>(tabId, message, null, (response) => {
     const validated = validateMessageForRun(response, runId);
-    if (!validated.ok || validated.message.type !== "PAGE_STATE") {
-      return null;
-    }
+    if (!validated.ok || validated.message.type !== "PAGE_STATE") return null;
     return validated.message.page_state;
   });
 }
@@ -242,200 +237,305 @@ function formatStepEntry(step: number, action: Action, page: PageState): string 
   return parts.join(" ");
 }
 
-/**
- * Ticket 12 single-step tracer bullet:
- * panel START_TASK -> OBSERVE -> POST /tasks -> POST /tasks/{id}/step -> GUIDE cursor.
- * Full TaskController loop, abort races, and recovery land in Tickets 13-16.
- */
-async function handleSingleStepStart(
-  runId: RunId,
-  goal: string,
-  mode: "guide" | "do",
+function isRunStale(runId: number): boolean {
+  return currentState.run_id !== runId || currentState.status !== "running";
+}
+
+function failRun(
+  runId: number,
+  error: string,
+  failureReason: string | null,
+  message: string,
+  logEntry: string = `Failed: ${error}`,
 ): Promise<StateUpdatedMessage> {
-  const fail = (error: string, message: string, log: string[] = []): Promise<StateUpdatedMessage> =>
-    saveAndEmitState({
-      type: "STATE_UPDATED",
-      run_id: runId,
-      status: "failed",
-      reason: null,
-      pause_reason: null,
-      amber_warning: false,
-      message,
-      ui_log: log.length > 0 ? log : [message],
-      pending_confirm: null,
-      last_error: error,
-    });
-
-  await saveAndEmitState({
-    ...IDLE_STATE,
+  return dispatch({
+    type: "FAIL",
     run_id: runId,
-    status: "running",
-    message: "Reading active page…",
-    ui_log: [`Started: ${goal}`],
+    error,
+    failure_reason: failureReason,
+    message,
+    log_entry: logEntry,
   });
+}
 
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || tab.id === undefined) {
-    return fail("unsupported_page", "Open a normal http(s) page first.");
+async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): Promise<void> {
+  const tabId = currentState.tab_id;
+  if (tabId === null) {
+    await failRun(runId, "unsupported_page", null, "Open a normal http(s) page first.", "Open a normal http(s) page first.");
+    return;
   }
 
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    await failRun(runId, "tab_closed", "tab_closed", "Task tab was closed.", "Task tab was closed.");
+    return;
+  }
+  if (isRunStale(runId)) return;
+
   const pingResult = await pingTab(tab, runId);
+  if (isRunStale(runId)) return;
   if (pingResult !== "connected") {
-    return fail(
+    await failRun(
+      runId,
       pingResult,
+      null,
       pingResult === "unsupported_page"
         ? "This page is restricted (unsupported_page)."
         : "Could not reach the page (injection_failed). Reload the tab and try again.",
     );
+    return;
   }
 
-  const snapshotId = `s-${runId}-1`;
-  const pageState = await observeTab(tab.id, runId, snapshotId);
-  if (!pageState) {
-    return fail("not_found", "Could not read interactive elements from this page.");
-  }
+  abortInFlightFetch();
+  const controller = new AbortController();
+  activeFetchAbort = controller;
 
   let taskId: string;
   try {
-    const taskResp = await fetch(`${BACKEND_URL}/tasks`, {
+    const resp = await fetch(`${BACKEND_URL}/tasks`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ goal, mode, profile_keys: [] }),
+      signal: controller.signal,
     });
-    if (!taskResp.ok) {
-      return fail("backend_error", `Backend /tasks returned HTTP ${taskResp.status}.`);
+    if (isRunStale(runId) || controller.signal.aborted) return;
+    if (!resp.ok) {
+      await failRun(runId, "backend_error", "backend_error", `Backend /tasks returned HTTP ${resp.status}.`, `Failed: backend_error (${resp.status})`);
+      return;
     }
-    const taskData = (await taskResp.json()) as { task_id?: unknown };
-    if (typeof taskData.task_id !== "string" || !taskData.task_id) {
-      return fail("backend_error", "Backend /tasks returned an invalid task_id.");
+    const data = (await resp.json()) as { task_id?: unknown };
+    if (typeof data.task_id === "string" && data.task_id && (isRunStale(runId) || controller.signal.aborted)) {
+      void sendEndTask(data.task_id, "stopped", null);
+      return;
     }
-    taskId = taskData.task_id;
+    if (isRunStale(runId) || controller.signal.aborted) return;
+    if (typeof data.task_id !== "string" || !data.task_id) {
+      await failRun(runId, "backend_error", "backend_error", "Backend /tasks returned an invalid task_id.");
+      return;
+    }
+    taskId = data.task_id;
   } catch (error) {
+    if (isRunStale(runId) || controller.signal.aborted) return;
     console.error("Failed to create task:", error);
-    return fail("backend_error", "Could not reach backend at http://127.0.0.1:8000.");
+    await failRun(runId, "backend_error", "backend_error", "Could not reach backend at http://127.0.0.1:8000.");
+    return;
+  } finally {
+    if (activeFetchAbort === controller) activeFetchAbort = null;
   }
 
-  let step: number;
-  let action: Action;
+  await dispatch({ type: "TASK_CREATED", run_id: runId, task_id: taskId });
+}
+
+async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void> {
+  const tabId = currentState.tab_id;
+  const taskId = currentState.task_id;
+  if (tabId === null || taskId === null || isRunStale(runId)) return;
+
+  let tab: chrome.tabs.Tab;
   try {
-    const stepResp = await fetch(`${BACKEND_URL}/tasks/${encodeURIComponent(taskId)}/step`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        request_id: crypto.randomUUID(),
-        mode,
-        previous: null,
-        user_reply: null,
-        page: pageState,
-      }),
-    });
-    if (stepResp.status === 429) {
-      return saveAndEmitState({
-        type: "STATE_UPDATED",
-        run_id: runId,
-        status: "paused",
-        reason: null,
-        pause_reason: "rate_limited",
-        amber_warning: false,
-        message: "Rate limited by LLM providers. Wait and try again.",
-        ui_log: [`Started: ${goal}`, "Paused: rate_limited"],
-        pending_confirm: null,
-        last_error: null,
-      });
-    }
-    if (stepResp.status === 422) {
-      return fail("model_error", "Model returned an invalid action (model_error).");
-    }
-    if (!stepResp.ok) {
-      return fail("backend_error", `Backend /step returned HTTP ${stepResp.status}.`);
-    }
-    const stepData = (await stepResp.json()) as { step?: unknown; action?: unknown };
-    if (typeof stepData.step !== "number" || !isAction(stepData.action)) {
-      return fail("backend_error", "Backend /step returned an invalid payload.");
-    }
-    step = stepData.step;
-    action = stepData.action;
-  } catch (error) {
-    console.error("Failed to fetch /step:", error);
-    return fail("backend_error", "Network error calling backend /step.");
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    await failRun(runId, "tab_closed", "tab_closed", "Task tab was closed.", "Task tab was closed.");
+    return;
+  }
+  if (isRunStale(runId)) return;
+  if (isRestrictedUrl(tab.url)) {
+    await dispatch({ type: "RESTRICTED_PAGE", run_id: runId });
+    return;
   }
 
-  // Reject stale snapshot_id strictly before moving the ghost cursor.
+  const snapshotId = `s-${runId}-${currentState.step + 1}`;
+  const pageState = await observeTab(tabId, runId, snapshotId);
+  if (isRunStale(runId)) return;
+  if (!pageState) {
+    await failRun(runId, "not_found", null, "Could not read interactive elements from this page.", "Failed: could not read page");
+    return;
+  }
+
+  const requestId = crypto.randomUUID();
+  await dispatch({ type: "SET_REQUEST_ID", run_id: runId, request_id: requestId });
+  if (isRunStale(runId)) return;
+
+  abortInFlightFetch();
+  const controller = new AbortController();
+  activeFetchAbort = controller;
+
+  let outcome;
+  try {
+    outcome = await fetchStepWithRetry({
+      url: `${BACKEND_URL}/tasks/${encodeURIComponent(taskId)}/step`,
+      body: { mode, previous: null, user_reply: null, page: pageState },
+      requestId,
+      expectedRunId: runId,
+      getRunId: () => currentState.run_id,
+      signal: controller.signal,
+      fetchImpl: fetch,
+    });
+  } finally {
+    if (activeFetchAbort === controller) activeFetchAbort = null;
+  }
+
+  if (outcome.kind === "aborted" || isRunStale(runId)) return;
+
+  if (outcome.kind === "rate_limited") {
+    await dispatch({
+      type: "RATE_LIMITED",
+      run_id: runId,
+      retry_after_seconds: outcome.retryAfterSeconds,
+    });
+    return;
+  }
+  if (outcome.kind === "model_error") {
+    await failRun(runId, "model_error", "model_error", "Model returned an invalid action (model_error).");
+    return;
+  }
+  if (outcome.kind === "backend_error") {
+    const suffix = outcome.status !== null ? ` (${outcome.status})` : "";
+    await failRun(runId, "backend_error", "backend_error", `Backend /step failed${suffix}.`, `Failed: backend_error${suffix}`);
+    return;
+  }
+
+  const data = outcome.data as { step?: unknown; action?: unknown };
+  if (typeof data.step !== "number" || !isAction(data.action)) {
+    await failRun(runId, "backend_error", "backend_error", "Backend /step returned an invalid payload.");
+    return;
+  }
+
+  const { step, action } = { step: data.step, action: data.action };
   if (action.snapshot_id !== snapshotId) {
-    return fail(
+    await failRun(
+      runId,
       "stale_snapshot",
+      null,
       `Rejected stale action (expected ${snapshotId}, got ${action.snapshot_id}).`,
-      [`Started: ${goal}`, `Rejected stale snapshot: ${action.snapshot_id}`],
+      `Rejected stale snapshot: ${action.snapshot_id}`,
     );
+    return;
   }
 
   const logEntry = formatStepEntry(step, action, pageState);
-  let occluded = false;
-
-  if (
-    action.element_id !== undefined &&
-    action.element_id !== null &&
-    (action.action === "click" ||
-      action.action === "type" ||
-      action.action === "select" ||
-      action.action === "scroll")
-  ) {
-    const guideMessage: WorkerToContentMessage = {
-      type: "GUIDE",
-      run_id: runId,
-      snapshot_id: snapshotId,
-      action,
-      amber_warning: false,
-    };
-    occluded = await sendToTabWithTimeout<boolean>(tab.id, guideMessage, false, (response) => {
-      const validated = validateMessageForRun(response, runId);
-      return (
-        validated.ok &&
-        validated.message.type === "GUIDE_EVENT" &&
-        validated.message.event === "occluded"
-      );
-    });
-  }
-
-  const uiLog = occluded
-    ? [`Started: ${goal}`, `${logEntry} (occluded)`]
-    : [`Started: ${goal}`, logEntry];
-
   if (action.action === "done") {
-    return saveAndEmitState({
-      ...IDLE_STATE,
+    await dispatch({
+      type: "COMPLETE",
       run_id: runId,
-      status: "done",
+      step,
       message: action.message ?? action.reason ?? "Done.",
-      ui_log: uiLog,
+      log_entry: logEntry,
     });
+    return;
   }
   if (action.action === "fail") {
-    return fail("agent_gave_up", action.message ?? action.reason ?? "Task failed.", uiLog);
+    await dispatch({
+      type: "FAIL",
+      run_id: runId,
+      error: "agent_gave_up",
+      failure_reason: "agent_gave_up",
+      message: action.message ?? action.reason ?? "Task failed.",
+      log_entry: logEntry,
+    });
+    return;
   }
   if (action.action === "ask_user") {
-    return saveAndEmitState({
-      ...IDLE_STATE,
+    await dispatch({
+      type: "ASK_USER",
       run_id: runId,
-      status: "waiting_user",
-      reason: "question",
-      message: action.message ?? action.reason ?? null,
-      ui_log: uiLog,
+      step,
+      message: action.message ?? action.reason ?? "Input needed.",
+      log_entry: logEntry,
     });
+    return;
   }
 
-  return saveAndEmitState({
-    ...IDLE_STATE,
+  await dispatch({
+    type: "GUIDE_STEP",
     run_id: runId,
-    status: "waiting_user",
-    reason: "guide_action",
-    amber_warning: occluded,
-    message: occluded
-      ? "Target element is covered by another element."
-      : action.reason || null,
-    ui_log: uiLog,
-    last_error: occluded ? "occluded" : null,
+    step,
+    action,
+    amber_warning: false,
+    message: action.reason || null,
+    log_entry: logEntry,
   });
+}
+
+async function handleShowGuideEffect(
+  runId: number,
+  action: Action,
+  amberWarning: boolean,
+): Promise<void> {
+  const tabId = currentState.tab_id;
+  if (
+    tabId === null ||
+    currentState.run_id !== runId ||
+    action.element_id === undefined ||
+    action.element_id === null
+  ) {
+    return;
+  }
+  const guideMessage: WorkerToContentMessage = {
+    type: "GUIDE",
+    run_id: runId,
+    snapshot_id: action.snapshot_id,
+    action,
+    amber_warning: amberWarning,
+  };
+  const occluded = await sendToTabWithTimeout<boolean>(tabId, guideMessage, false, (response) => {
+    const validated = validateMessageForRun(response, runId);
+    return (
+      validated.ok &&
+      validated.message.type === "GUIDE_EVENT" &&
+      validated.message.event === "occluded"
+    );
+  });
+  if (occluded && currentState.run_id === runId && currentState.status === "waiting_user") {
+    currentState = {
+      ...currentState,
+      amber_warning: true,
+      last_error: "occluded",
+      message: "Target element is covered by another element.",
+      ui_log: [...currentState.ui_log, "Target element is occluded"],
+    };
+    await persistSession(currentState);
+    emitPanelState(currentState);
+  }
+}
+
+async function handleTestPing(runId: RunId): Promise<PingResult> {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab) return "unsupported_page";
+  return pingTab(tab, runId);
+}
+
+let debugObserveSequence = 0;
+
+async function handleTestObserve(
+  runId: RunId,
+): Promise<{ result: ObserveDebugResult; count: number; omitted_count: number }> {
+  const failed = (result: ObserveDebugResult) => ({ result, count: 0, omitted_count: 0 });
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || tab.id === undefined) return failed("unsupported_page");
+  const pingResult = await pingTab(tab, runId);
+  if (pingResult !== "connected") return failed(pingResult);
+
+  debugObserveSequence += 1;
+  const message: WorkerToContentMessage = {
+    type: "TEST_OBSERVE",
+    run_id: runId,
+    snapshot_id: `debug-${runId}-${debugObserveSequence}`,
+  };
+  const counts = await sendToTabWithTimeout<{ count: number; omitted_count: number } | null>(
+    tab.id,
+    message,
+    null,
+    (response) => {
+      const validated = validateMessageForRun(response, runId);
+      if (!validated.ok || validated.message.type !== "TEST_OBSERVE_COUNT") return null;
+      return { count: validated.message.count, omitted_count: validated.message.omitted_count };
+    },
+  );
+  if (!counts) return failed("observe_failed");
+  return { result: "connected", count: counts.count, omitted_count: counts.omitted_count };
 }
 
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
@@ -449,37 +549,80 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     return false;
   }
 
-  if (result.message.type === "GET_STATE") {
-    void readSavedState().then((state) => sendResponse(state));
+  const msg = result.message;
+
+  if (msg.type === "GET_STATE") {
+    void ensureStateLoaded().then((state) => sendResponse(toPanelMessage(state)));
     return true;
   }
 
-  if (result.message.type === "START_TASK") {
-    const { run_id, goal, mode } = result.message;
-    void handleSingleStepStart(run_id, goal, mode)
-      .catch((error) => {
-        console.error("START_TASK failed:", error);
-        return saveAndEmitState({
-          ...IDLE_STATE,
-          run_id,
-          status: "failed",
-          message: "Unexpected error running task.",
-          ui_log: ["Unexpected error running task."],
-          last_error: "backend_error",
-        });
-      })
-      .then((state) => sendResponse(state));
+  if (msg.type === "START_TASK") {
+    void chrome.tabs
+      .query({ active: true, currentWindow: true })
+      .then(([tab]) =>
+        dispatch({
+          type: "START",
+          goal: msg.goal,
+          mode: msg.mode,
+          tab_id: tab?.id ?? null,
+        }),
+      )
+      .then((panelState) => sendResponse(panelState));
     return true;
   }
 
-  if (result.message.type === "TEST_PING_ACTIVE_TAB") {
-    const { run_id } = result.message;
-    void handleTestPing(run_id)
+  if (msg.type === "SET_MODE") {
+    void dispatch({ type: "SET_MODE", mode: msg.mode }).then((panelState) =>
+      sendResponse(panelState),
+    );
+    return true;
+  }
+
+  if (msg.type === "PAUSE") {
+    void dispatch({ type: "PAUSE" }).then((panelState) => sendResponse(panelState));
+    return true;
+  }
+
+  if (msg.type === "RESUME") {
+    void dispatch({ type: "RESUME" }).then((panelState) => sendResponse(panelState));
+    return true;
+  }
+
+  if (msg.type === "STOP") {
+    void dispatch({ type: "STOP" }).then((panelState) => sendResponse(panelState));
+    return true;
+  }
+
+  // START/PAUSE/RESUME/STOP always advance the worker-owned run_id.
+  // CONTINUE/USER_REPLY/CONFIRM must echo currentState.run_id (enforced in reduceTask).
+  if (msg.type === "CONTINUE") {
+    void dispatch({ type: "CONTINUE", run_id: msg.run_id }).then((panelState) =>
+      sendResponse(panelState),
+    );
+    return true;
+  }
+
+  if (msg.type === "USER_REPLY") {
+    void dispatch({ type: "USER_REPLY", run_id: msg.run_id, text: msg.text }).then(
+      (panelState) => sendResponse(panelState),
+    );
+    return true;
+  }
+
+  if (msg.type === "CONFIRM") {
+    void dispatch({ type: "CONFIRM", run_id: msg.run_id, decision: msg.decision }).then(
+      (panelState) => sendResponse(panelState),
+    );
+    return true;
+  }
+
+  if (msg.type === "TEST_PING_ACTIVE_TAB") {
+    void handleTestPing(msg.run_id)
       .catch(() => "injection_failed" as const)
       .then((pingResult) => {
         const reply: WorkerToPanelMessage = {
           type: "TEST_PING_RESULT",
-          run_id,
+          run_id: msg.run_id,
           result: pingResult,
         };
         sendResponse(reply);
@@ -487,18 +630,13 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     return true;
   }
 
-  if (result.message.type === "TEST_OBSERVE_ACTIVE_TAB") {
-    const { run_id } = result.message;
-    void handleTestObserve(run_id)
-      .catch(() => ({
-        result: "observe_failed" as const,
-        count: 0,
-        omitted_count: 0,
-      }))
+  if (msg.type === "TEST_OBSERVE_ACTIVE_TAB") {
+    void handleTestObserve(msg.run_id)
+      .catch(() => ({ result: "observe_failed" as const, count: 0, omitted_count: 0 }))
       .then((observeResult) => {
         const reply: WorkerToPanelMessage = {
           type: "TEST_OBSERVE_RESULT",
-          run_id,
+          run_id: msg.run_id,
           result: observeResult.result,
           count: observeResult.count,
           omitted_count: observeResult.omitted_count,

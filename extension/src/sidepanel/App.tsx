@@ -25,6 +25,7 @@ interface ObserveOutcome {
 }
 
 interface TaskSnapshot {
+  run_id: number;
   status: TaskStatus;
   message: string | null;
   ui_log: string[];
@@ -32,6 +33,7 @@ interface TaskSnapshot {
 }
 
 const INITIAL_TASK: TaskSnapshot = {
+  run_id: 0,
   status: "idle",
   message: null,
   ui_log: [],
@@ -42,6 +44,7 @@ function toTaskSnapshot(
   msg: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>,
 ): TaskSnapshot {
   return {
+    run_id: msg.run_id,
     status: msg.status,
     message: msg.message,
     ui_log: msg.ui_log,
@@ -97,6 +100,23 @@ async function sendPanelMessage<R extends WorkerToPanelMessage["type"]>(
   }
 }
 
+async function sendTaskCommand(
+  request: PanelToWorkerMessage,
+): Promise<Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }> | null> {
+  try {
+    // The service worker owns and advances task run_id, so validate shape rather than echoing request.run_id.
+    const response: unknown = await chrome.runtime.sendMessage(request);
+    const result = validateMessage(response);
+    if (result.ok && result.message.type === "STATE_UPDATED") {
+      return result.message;
+    }
+    return null;
+  } catch (error) {
+    console.error(`${request.type} request failed:`, error);
+    return null;
+  }
+}
+
 /**
  * Side panel shell. Holds local form state until the task controller is wired
  * in later tickets. The connection check is temporary for Ticket 03.
@@ -112,48 +132,73 @@ export function App() {
   const [taskState, setTaskState] = useState<TaskSnapshot>(INITIAL_TASK);
   const [starting, setStarting] = useState(false);
 
+  const applyStateUpdate = (
+    msg: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>,
+  ) => {
+    setTaskState((prev) => (msg.run_id >= prev.run_id ? toTaskSnapshot(msg) : prev));
+  };
+
   useEffect(() => {
     const onMessage = (message: unknown, sender: chrome.runtime.MessageSender) => {
       if (!isTrustedExtensionSender(sender, chrome.runtime.id)) return;
       const validated = validateMessage(message);
       if (validated.ok && validated.message.type === "STATE_UPDATED") {
-        panelRunSequence = Math.max(panelRunSequence, validated.message.run_id);
-        setTaskState(toTaskSnapshot(validated.message));
+        applyStateUpdate(validated.message);
       }
     };
     chrome.runtime.onMessage.addListener(onMessage);
-    // Do NOT check run_id on GET_STATE: the worker's saved state holds the authoritative run_id.
-    const getStateRequest: PanelToWorkerMessage = { type: "GET_STATE", run_id: nextRunId() };
-    void chrome.runtime
-      .sendMessage(getStateRequest)
-      .then((response: unknown) => {
-        const validated = validateMessage(response);
-        if (!validated.ok || validated.message.type !== "STATE_UPDATED") return;
-        panelRunSequence = Math.max(panelRunSequence, validated.message.run_id);
-        setTaskState(toTaskSnapshot(validated.message));
-      })
-      .catch((error) => console.error("GET_STATE request failed:", error));
+    void sendTaskCommand({ type: "GET_STATE", run_id: 0 }).then((saved) => {
+      if (saved) applyStateUpdate(saved);
+    });
     return () => chrome.runtime.onMessage.removeListener(onMessage);
   }, []);
+
+  const isActive =
+    taskState.status === "running" ||
+    taskState.status === "waiting_user" ||
+    taskState.status === "paused";
+
+  async function sendControl(
+    message: Extract<PanelToWorkerMessage, { type: "PAUSE" | "RESUME" | "STOP" }>,
+  ) {
+    const response = await sendTaskCommand(message);
+    if (response) applyStateUpdate(response);
+  }
+
+  function changeMode(nextMode: Mode) {
+    setMode(nextMode);
+    if (isActive) {
+      void sendTaskCommand({
+        type: "SET_MODE",
+        run_id: taskState.run_id,
+        mode: nextMode,
+      }).then((updated) => {
+        if (updated) applyStateUpdate(updated);
+      });
+    }
+  }
 
   async function startTask() {
     const trimmed = goal.trim();
     if (!trimmed) return;
     setStarting(true);
     try {
-      const response = await sendPanelMessage(
-        { type: "START_TASK", run_id: nextRunId(), goal: trimmed, mode },
-        "STATE_UPDATED",
-      );
+      const response = await sendTaskCommand({
+        type: "START_TASK",
+        run_id: taskState.run_id,
+        goal: trimmed,
+        mode,
+      });
       if (response) {
-        setTaskState(toTaskSnapshot(response));
+        applyStateUpdate(response);
       } else {
-        setTaskState({
+        setTaskState((prev) => ({
+          ...prev,
           status: "failed",
           message: "Could not reach extension service worker.",
           ui_log: ["Could not reach extension service worker."],
           last_error: "worker_error",
-        });
+        }));
       }
     } finally {
       setStarting(false);
@@ -231,20 +276,50 @@ export function App() {
                   type="button"
                   className={mode === option.value ? "segment active" : "segment"}
                   aria-pressed={mode === option.value}
-                  onClick={() => setMode(option.value)}
+                  onClick={() => changeMode(option.value)}
                 >
                   {option.label}
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              className="start-button"
-              onClick={() => void startTask()}
-              disabled={starting || !goal.trim()}
-            >
-              {starting ? "Starting…" : "Start"}
-            </button>
+            <div className="task-buttons">
+              {taskState.status === "paused" && (
+                <button
+                  type="button"
+                  className="control-button"
+                  onClick={() => void sendControl({ type: "RESUME", run_id: taskState.run_id })}
+                >
+                  Resume
+                </button>
+              )}
+              {(taskState.status === "running" || taskState.status === "waiting_user") && (
+                <button
+                  type="button"
+                  className="control-button"
+                  onClick={() => void sendControl({ type: "PAUSE", run_id: taskState.run_id })}
+                >
+                  Pause
+                </button>
+              )}
+              {isActive ? (
+                <button
+                  type="button"
+                  className="control-button"
+                  onClick={() => void sendControl({ type: "STOP", run_id: taskState.run_id })}
+                >
+                  Stop
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="start-button"
+                  onClick={() => void startTask()}
+                  disabled={starting || !goal.trim()}
+                >
+                  {starting ? "Starting…" : "Start"}
+                </button>
+              )}
+            </div>
           </div>
           <p className="mode-description" aria-live="polite">
             {MODE_DESCRIPTIONS[mode]}

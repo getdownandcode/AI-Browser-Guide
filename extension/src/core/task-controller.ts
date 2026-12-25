@@ -1,0 +1,666 @@
+/**
+ * Pure TaskController reducer and race-safe fetch retry helper (Ticket 13).
+ * Zero chrome.* or DOM dependencies so Node 24's node:test exercises it directly.
+ *
+ * Implements the transition table in docs/behavior.md and the storage.session
+ * shape in docs/architecture.md (UI display log only — never a full history array).
+ */
+import type {
+  Action,
+  ConfirmBinding,
+  Mode,
+  PauseReason,
+  TaskStatus,
+  WaitingReason,
+} from "./messages.ts";
+
+export interface TaskSessionState {
+  task_id: string | null;
+  tab_id: number | null;
+  goal: string | null;
+  mode: Mode;
+  status: TaskStatus;
+  reason: WaitingReason | null;
+  pause_reason: PauseReason | null;
+  amber_warning: boolean;
+  run_id: number;
+  step: number;
+  message: string | null;
+  // UI display log ONLY — Postgres owns step history (ADR 0001).
+  ui_log: string[];
+  pending_action: Action | null;
+  pending_confirm: ConfirmBinding | null;
+  request_id: string | null;
+  approved_profile_origins: string[];
+  last_error: string | null;
+  reject_streak: number;
+}
+
+export type TaskEffect =
+  | { type: "PERSIST" }
+  | { type: "EMIT_STATE" }
+  | { type: "ABORT_FETCH" }
+  | { type: "CLEAR_CURSOR" }
+  | { type: "CREATE_TASK"; run_id: number; goal: string; mode: Mode }
+  | { type: "REQUEST_STEP"; run_id: number; mode: Mode }
+  | { type: "SHOW_GUIDE"; run_id: number; action: Action; amber_warning: boolean }
+  | {
+      type: "END_TASK";
+      task_id: string;
+      status: "done" | "failed" | "stopped";
+      failure_reason: string | null;
+    };
+
+export type TaskEvent =
+  | { type: "START"; goal: string; mode: Mode; tab_id: number | null }
+  | { type: "SET_MODE"; mode: Mode }
+  | { type: "TASK_CREATED"; run_id: number; task_id: string }
+  | { type: "SET_REQUEST_ID"; run_id: number; request_id: string }
+  | {
+      type: "GUIDE_STEP";
+      run_id: number;
+      step: number;
+      action: Action;
+      amber_warning: boolean;
+      message: string | null;
+      log_entry: string;
+      last_error?: string | null;
+    }
+  | { type: "ASK_USER"; run_id: number; step: number; message: string; log_entry: string }
+  | {
+      type: "SAFETY_STOP";
+      run_id: number;
+      step: number;
+      action: Action;
+      message: string;
+      pending_confirm: ConfirmBinding | null;
+      log_entry: string;
+    }
+  | { type: "USER_ACTED"; run_id: number }
+  | { type: "CONTINUE"; run_id: number }
+  | { type: "USER_REPLY"; run_id: number; text: string }
+  | { type: "CONFIRM"; run_id: number; decision: "approve" | "reject" }
+  | { type: "PAUSE" }
+  | { type: "RESUME" }
+  | { type: "STOP" }
+  | { type: "RESTRICTED_PAGE"; run_id: number }
+  | { type: "RATE_LIMITED"; run_id: number; retry_after_seconds: number | null }
+  | { type: "COMPLETE"; run_id: number; step?: number; message: string; log_entry: string }
+  | {
+      type: "FAIL";
+      run_id: number;
+      error: string;
+      failure_reason: string | null;
+      message: string;
+      log_entry: string;
+    };
+
+export interface ReduceResult {
+  nextState: TaskSessionState;
+  effects: TaskEffect[];
+}
+
+export const INITIAL_TASK_SESSION: TaskSessionState = {
+  task_id: null,
+  tab_id: null,
+  goal: null,
+  mode: "guide",
+  status: "idle",
+  reason: null,
+  pause_reason: null,
+  amber_warning: false,
+  run_id: 0,
+  step: 0,
+  message: null,
+  ui_log: [],
+  pending_action: null,
+  pending_confirm: null,
+  request_id: null,
+  approved_profile_origins: [],
+  last_error: null,
+  reject_streak: 0,
+};
+
+function isActiveStatus(status: TaskStatus): boolean {
+  return status === "running" || status === "waiting_user" || status === "paused";
+}
+
+function appendLog(log: readonly string[], entry: string): string[] {
+  return [...log, entry];
+}
+
+function noop(state: TaskSessionState): ReduceResult {
+  return { nextState: state, effects: [] };
+}
+
+/** Pure state transition function matching docs/behavior.md. */
+export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceResult {
+  switch (event.type) {
+    case "START": {
+      const nextRunId = state.run_id + 1;
+      const nextState: TaskSessionState = {
+        ...INITIAL_TASK_SESSION,
+        task_id: null,
+        tab_id: event.tab_id,
+        goal: event.goal,
+        mode: event.mode,
+        status: "running",
+        run_id: nextRunId,
+        message: "Reading active page…",
+        ui_log: [`Started: ${event.goal}`],
+      };
+      const effects: TaskEffect[] = [];
+      if (isActiveStatus(state.status)) {
+        effects.push({ type: "ABORT_FETCH" }, { type: "CLEAR_CURSOR" });
+      }
+      effects.push(
+        { type: "PERSIST" },
+        { type: "EMIT_STATE" },
+        { type: "CREATE_TASK", run_id: nextRunId, goal: event.goal, mode: event.mode },
+      );
+      return { nextState, effects };
+    }
+
+    case "SET_MODE": {
+      if (state.mode === event.mode) return noop(state);
+      return {
+        nextState: { ...state, mode: event.mode },
+        effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
+      };
+    }
+
+    case "TASK_CREATED": {
+      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      return {
+        nextState: { ...state, task_id: event.task_id },
+        effects: [
+          { type: "PERSIST" },
+          { type: "REQUEST_STEP", run_id: state.run_id, mode: state.mode },
+        ],
+      };
+    }
+
+    case "SET_REQUEST_ID": {
+      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      return {
+        nextState: { ...state, request_id: event.request_id },
+        effects: [{ type: "PERSIST" }],
+      };
+    }
+
+    case "GUIDE_STEP": {
+      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      return {
+        nextState: {
+          ...state,
+          status: "waiting_user",
+          reason: "guide_action",
+          pause_reason: null,
+          amber_warning: event.amber_warning,
+          step: event.step,
+          message: event.message,
+          pending_action: event.action,
+          pending_confirm: null,
+          request_id: null,
+          last_error: event.last_error ?? null,
+          ui_log: appendLog(state.ui_log, event.log_entry),
+        },
+        effects: [
+          {
+            type: "SHOW_GUIDE",
+            run_id: state.run_id,
+            action: event.action,
+            amber_warning: event.amber_warning,
+          },
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
+        ],
+      };
+    }
+
+    case "ASK_USER": {
+      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      return {
+        nextState: {
+          ...state,
+          status: "waiting_user",
+          reason: "question",
+          pause_reason: null,
+          amber_warning: false,
+          step: event.step,
+          message: event.message,
+          pending_action: null,
+          pending_confirm: null,
+          request_id: null,
+          ui_log: appendLog(state.ui_log, event.log_entry),
+        },
+        effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
+      };
+    }
+
+    case "SAFETY_STOP": {
+      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      return {
+        nextState: {
+          ...state,
+          status: "waiting_user",
+          reason: "safety",
+          pause_reason: null,
+          amber_warning: true,
+          step: event.step,
+          message: event.message,
+          pending_action: event.action,
+          pending_confirm: event.pending_confirm,
+          request_id: null,
+          ui_log: appendLog(state.ui_log, event.log_entry),
+        },
+        effects: [
+          { type: "SHOW_GUIDE", run_id: state.run_id, action: event.action, amber_warning: true },
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
+        ],
+      };
+    }
+
+    case "USER_ACTED":
+    case "CONTINUE":
+    case "USER_REPLY": {
+      if (state.status !== "waiting_user" || event.run_id !== state.run_id) return noop(state);
+      const nextRunId = state.run_id + 1;
+      const logEntry =
+        event.type === "USER_REPLY" ? `Reply: ${event.text}` : undefined;
+      return {
+        nextState: {
+          ...state,
+          status: "running",
+          reason: null,
+          pause_reason: null,
+          amber_warning: false,
+          pending_confirm: null,
+          request_id: null,
+          reject_streak: 0,
+          run_id: nextRunId,
+          ui_log: logEntry ? appendLog(state.ui_log, logEntry) : state.ui_log,
+        },
+        effects: [
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
+          { type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode },
+        ],
+      };
+    }
+
+    case "CONFIRM": {
+      if (state.status !== "waiting_user" || event.run_id !== state.run_id) return noop(state);
+      const nextRunId = state.run_id + 1;
+      if (event.decision === "approve") {
+        return {
+          nextState: {
+            ...state,
+            status: "running",
+            reason: null,
+            amber_warning: false,
+            pending_confirm: null,
+            reject_streak: 0,
+            run_id: nextRunId,
+          },
+          effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
+        };
+      }
+      const nextStreak = state.reject_streak + 1;
+      if (nextStreak >= 2) {
+        return {
+          nextState: {
+            ...state,
+            status: "paused",
+            reason: null,
+            pause_reason: "user",
+            amber_warning: false,
+            pending_confirm: null,
+            pending_action: null,
+            request_id: null,
+            reject_streak: 0,
+            run_id: nextRunId,
+            last_error: "user_rejected",
+            message: "Paused after 2 rejected confirmations.",
+            ui_log: appendLog(state.ui_log, "Paused: 2 confirmations rejected"),
+          },
+          effects: [
+            { type: "CLEAR_CURSOR" },
+            { type: "PERSIST" },
+            { type: "EMIT_STATE" },
+          ],
+        };
+      }
+      return {
+        nextState: {
+          ...state,
+          status: "running",
+          reason: null,
+          amber_warning: false,
+          pending_confirm: null,
+          pending_action: null,
+          request_id: null,
+          reject_streak: nextStreak,
+          run_id: nextRunId,
+          last_error: "user_rejected",
+          ui_log: appendLog(state.ui_log, "Confirmation rejected"),
+        },
+        effects: [
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
+          { type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode },
+        ],
+      };
+    }
+
+    case "PAUSE": {
+      if (state.status !== "running" && state.status !== "waiting_user") return noop(state);
+      const nextRunId = state.run_id + 1;
+      return {
+        nextState: {
+          ...state,
+          status: "paused",
+          reason: null,
+          pause_reason: "user",
+          amber_warning: false,
+          pending_confirm: null,
+          request_id: null,
+          run_id: nextRunId,
+          message: "Paused.",
+          ui_log: appendLog(state.ui_log, "Paused by user"),
+        },
+        effects: [
+          { type: "ABORT_FETCH" },
+          { type: "CLEAR_CURSOR" },
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
+        ],
+      };
+    }
+
+    case "RESUME": {
+      if (state.status !== "paused") return noop(state);
+      const nextRunId = state.run_id + 1;
+      return {
+        nextState: {
+          ...state,
+          status: "running",
+          reason: null,
+          pause_reason: null,
+          amber_warning: false,
+          request_id: null,
+          last_error: null,
+          run_id: nextRunId,
+          message: "Resuming…",
+          ui_log: appendLog(state.ui_log, "Resumed"),
+        },
+        effects: [
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
+          { type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode },
+        ],
+      };
+    }
+
+    case "RESTRICTED_PAGE": {
+      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      const nextRunId = state.run_id + 1;
+      return {
+        nextState: {
+          ...state,
+          status: "paused",
+          reason: null,
+          pause_reason: "restricted_page",
+          amber_warning: false,
+          request_id: null,
+          run_id: nextRunId,
+          message: "Navigated to a restricted page. Return to a normal page and press Resume.",
+          ui_log: appendLog(state.ui_log, "Paused: restricted_page"),
+        },
+        effects: [
+          { type: "ABORT_FETCH" },
+          { type: "CLEAR_CURSOR" },
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
+        ],
+      };
+    }
+
+    case "RATE_LIMITED": {
+      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      const nextRunId = state.run_id + 1;
+      const waitHint =
+        event.retry_after_seconds !== null ? ` Wait ${event.retry_after_seconds}s.` : "";
+      return {
+        nextState: {
+          ...state,
+          status: "paused",
+          reason: null,
+          pause_reason: "rate_limited",
+          amber_warning: false,
+          request_id: null,
+          last_error: null,
+          run_id: nextRunId,
+          message: `Rate limited by LLM providers.${waitHint}`,
+          ui_log: appendLog(state.ui_log, "Paused: rate_limited"),
+        },
+        effects: [
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
+        ],
+      };
+    }
+
+    case "STOP": {
+      if (!isActiveStatus(state.status)) return noop(state);
+      const nextRunId = state.run_id + 1;
+      const effects: TaskEffect[] = [
+        { type: "ABORT_FETCH" },
+        { type: "CLEAR_CURSOR" },
+      ];
+      if (state.task_id) {
+        effects.push({
+          type: "END_TASK",
+          task_id: state.task_id,
+          status: "stopped",
+          failure_reason: null,
+        });
+      }
+      effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
+      return {
+        nextState: {
+          ...state,
+          status: "stopped",
+          reason: null,
+          pause_reason: null,
+          amber_warning: false,
+          pending_action: null,
+          pending_confirm: null,
+          request_id: null,
+          run_id: nextRunId,
+          message: "Stopped.",
+          ui_log: appendLog(state.ui_log, "Stopped"),
+        },
+        effects,
+      };
+    }
+
+    case "COMPLETE": {
+      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      const effects: TaskEffect[] = [];
+      if (state.task_id) {
+        effects.push({
+          type: "END_TASK",
+          task_id: state.task_id,
+          status: "done",
+          failure_reason: null,
+        });
+      }
+      effects.push(
+        { type: "CLEAR_CURSOR" },
+        { type: "PERSIST" },
+        { type: "EMIT_STATE" },
+      );
+      return {
+        nextState: {
+          ...state,
+          status: "done",
+          reason: null,
+          pause_reason: null,
+          amber_warning: false,
+          pending_action: null,
+          pending_confirm: null,
+          request_id: null,
+          step: event.step ?? state.step,
+          message: event.message,
+          last_error: null,
+          ui_log: appendLog(state.ui_log, event.log_entry),
+        },
+        effects,
+      };
+    }
+
+    case "FAIL": {
+      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      const effects: TaskEffect[] = [];
+      if (state.task_id) {
+        effects.push({
+          type: "END_TASK",
+          task_id: state.task_id,
+          status: "failed",
+          failure_reason: event.failure_reason,
+        });
+      }
+      effects.push(
+        { type: "CLEAR_CURSOR" },
+        { type: "PERSIST" },
+        { type: "EMIT_STATE" },
+      );
+      return {
+        nextState: {
+          ...state,
+          status: "failed",
+          reason: null,
+          pause_reason: null,
+          amber_warning: false,
+          pending_action: null,
+          pending_confirm: null,
+          request_id: null,
+          last_error: event.error,
+          message: event.message,
+          ui_log: appendLog(state.ui_log, event.log_entry),
+        },
+        effects,
+      };
+    }
+  }
+}
+
+export type FetchStepOutcome =
+  | { kind: "ok"; data: unknown }
+  | { kind: "aborted" }
+  | { kind: "rate_limited"; retryAfterSeconds: number | null }
+  | { kind: "model_error" }
+  | { kind: "backend_error"; status: number | null };
+
+export interface FetchStepOptions {
+  url: string;
+  body: Record<string, unknown>;
+  requestId: string;
+  expectedRunId: number;
+  getRunId: () => number;
+  signal: AbortSignal;
+  fetchImpl: typeof fetch;
+}
+
+const RETRYABLE_STATUSES = new Set([502, 503, 504]);
+
+function isAbortError(error: unknown, signal: AbortSignal): boolean {
+  return (
+    signal.aborted ||
+    (error instanceof Error && error.name === "AbortError")
+  );
+}
+
+function parseRetryAfterHeader(value: string | null): number | null {
+  if (!value) return null;
+  const parsed = Number.parseFloat(value.trim());
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.ceil(parsed) : null;
+}
+
+/**
+ * POST /step with AbortController support and exactly 1 automatic retry using
+ * the SAME request_id on network error or 502/503/504 (only if run_id is unchanged).
+ */
+export async function fetchStepWithRetry(
+  options: FetchStepOptions,
+): Promise<FetchStepOutcome> {
+  const { url, body, requestId, expectedRunId, getRunId, signal, fetchImpl } = options;
+  const payload = JSON.stringify({ ...body, request_id: requestId });
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (signal.aborted || getRunId() !== expectedRunId) {
+      return { kind: "aborted" };
+    }
+
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+        signal,
+      });
+    } catch (error) {
+      if (isAbortError(error, signal) || getRunId() !== expectedRunId) {
+        return { kind: "aborted" };
+      }
+      if (attempt === 0) continue;
+      return { kind: "backend_error", status: null };
+    }
+
+    if (signal.aborted || getRunId() !== expectedRunId) {
+      return { kind: "aborted" };
+    }
+
+    if (RETRYABLE_STATUSES.has(response.status)) {
+      if (attempt === 0 && getRunId() === expectedRunId && !signal.aborted) {
+        continue;
+      }
+      return { kind: "backend_error", status: response.status };
+    }
+
+    if (response.status === 429) {
+      return {
+        kind: "rate_limited",
+        retryAfterSeconds: parseRetryAfterHeader(response.headers.get("retry-after")),
+      };
+    }
+
+    if (response.status === 422) {
+      return { kind: "model_error" };
+    }
+
+    if (!response.ok) {
+      return { kind: "backend_error", status: response.status };
+    }
+
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch (error) {
+      if (isAbortError(error, signal) || getRunId() !== expectedRunId) {
+        return { kind: "aborted" };
+      }
+      return { kind: "backend_error", status: response.status };
+    }
+
+    if (signal.aborted || getRunId() !== expectedRunId) {
+      return { kind: "aborted" };
+    }
+    return { kind: "ok", data };
+  }
+
+  return { kind: "backend_error", status: null };
+}
