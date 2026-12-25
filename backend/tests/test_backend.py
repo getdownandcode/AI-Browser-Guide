@@ -7,6 +7,8 @@ import sys
 
 from dotenv import load_dotenv
 from fastapi.testclient import TestClient
+import httpx
+import json
 import psycopg
 import pytest
 
@@ -19,11 +21,20 @@ from app.main import create_app
 from app.models import Action, HistoryEntry, PageState
 from app.prompt import (
     FLAT_ACTION_JSON_SCHEMA,
+    STRICT_FLAT_ACTION_JSON_SCHEMA,
     SYSTEM_PROMPT,
     ActionValidationError,
     build_prompt,
     escape_untrusted_json,
     validate_and_harden_action,
+)
+from app.providers import (
+    FallbackLLMRouter,
+    OpenRouterProvider,
+    ProviderRateLimitError,
+    RateLimitExhaustedError,
+    _parse_retry_after,
+    parse_fallback_chain,
 )
 
 EXT_ORIGIN = "chrome-extension://gfiiojldciigfocmcpbilgcfkebajfpe"
@@ -502,3 +513,209 @@ def test_validation_retries_once_then_recovers_or_returns_model_error(
         json={"request_id": str(uuid4()), "mode": "guide", "user_reply": "a" * 501, "page": _sample_page()},
         headers=VALID_HEADERS,
     ).status_code == 422
+
+
+def test_openrouter_payload_modes_and_usage_extraction() -> None:
+    captured_requests: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "snapshot_id": "s1",
+                                    "action": "click",
+                                    "element_id": 1,
+                                    "value": None,
+                                    "reason": "Open origin",
+                                    "risk": "low",
+                                    "risk_reasons": [],
+                                    "expected": None,
+                                    "clear_first": False,
+                                    "press_enter": False,
+                                    "direction": None,
+                                    "message": None,
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 25},
+            },
+        )
+
+    page = PageState.model_validate(_sample_page())
+    with httpx.Client(transport=httpx.MockTransport(handler)) as mock_client:
+        strict_provider = OpenRouterProvider("fake-key", "nvidia/nemotron-3.5-super-vl:free", client=mock_client)
+        raw, usage = strict_provider.decide("Find bus", page, [], None, [])
+        assert json.loads(raw)["action"] == "click"
+        assert usage.model_used == "openrouter:nvidia/nemotron-3.5-super-vl:free"
+        assert usage.input_tokens == 120 and usage.output_tokens == 25
+
+        flint_provider = OpenRouterProvider("fake-key", "recursive/flint-v1.1:free", client=mock_client)
+        flint_provider.decide("Find bus", page, [], None, [])
+
+    strict_payload = captured_requests[0]
+    assert strict_payload["response_format"]["type"] == "json_schema"
+    assert strict_payload["response_format"]["json_schema"]["strict"] is True
+    assert strict_payload["provider"] == {"require_parameters": True}
+    assert STRICT_FLAT_ACTION_JSON_SCHEMA["additionalProperties"] is False
+    assert set(STRICT_FLAT_ACTION_JSON_SCHEMA["required"]) == set(
+        STRICT_FLAT_ACTION_JSON_SCHEMA["properties"].keys()
+    )
+
+    flint_payload = captured_requests[1]
+    assert flint_payload["response_format"] == {"type": "json_object"}
+    assert "provider" not in flint_payload
+    assert "action_schema" in flint_payload["messages"][1]["content"]
+
+
+def test_fallback_router_account_vs_upstream_429_blank_keys_and_retry_after(
+    db_url: str, created_tasks: list[UUID]
+) -> None:
+    page = PageState.model_validate(_sample_page())
+    assert parse_fallback_chain(" openrouter:z-ai/glm-5.3:free , , gemini:gemini-4-hydrogen ") == [
+        ("openrouter", "z-ai/glm-5.3:free"),
+        ("gemini", "gemini-4-hydrogen"),
+    ]
+    # OpenRouter X-RateLimit-Reset is Unix milliseconds.
+    assert _parse_retry_after(httpx.Headers({"x-ratelimit-reset": "1005000"}), now_seconds=1000.0) == 5
+    assert _parse_retry_after(httpx.Headers({"retry-after": "12"})) == 12
+
+    # 1. Upstream congestion 429 on primary tries next openrouter model; blank-key groq is skipped.
+    upstream_calls: list[str] = []
+
+    def upstream_factory(provider: str, model: str):
+        if provider == "groq":
+            return None  # blank GROQ_API_KEY skipped
+        class _Stub:
+            def decide(self, *args, **kwargs):
+                upstream_calls.append(f"{provider}:{model}")
+                if model == "nvidia/nemotron-3.5-super-vl:free":
+                    raise ProviderRateLimitError("openrouter", model, 429, account_level=False, retry_after_seconds=9)
+                return Action(snapshot_id="s1", action="click", element_id=1, reason="Fallback ok"), Usage(
+                    model_used=f"{provider}:{model}", input_tokens=30, output_tokens=8, latency_ms=42
+                )
+        return _Stub()
+
+    router_upstream = FallbackLLMRouter(
+        primary=("openrouter", "nvidia/nemotron-3.5-super-vl:free"),
+        fallbacks=[
+            ("openrouter", "z-ai/glm-5.3:free"),
+            ("groq", "openai/gpt-oss-120b"),
+        ],
+        provider_factory=upstream_factory,
+    )
+    client, _ = _make_client(db_url, router_upstream)
+    t_id = UUID(client.post("/tasks", json={"goal": "Fallback test", "mode": "guide"}, headers=VALID_HEADERS).json()["task_id"])
+    created_tasks.append(t_id)
+    resp = client.post(f"/tasks/{t_id}/step", json={"request_id": str(uuid4()), "mode": "guide", "page": _sample_page()}, headers=VALID_HEADERS)
+    assert resp.status_code == 200
+    assert upstream_calls == [
+        "openrouter:nvidia/nemotron-3.5-super-vl:free",
+        "openrouter:z-ai/glm-5.3:free",
+    ]
+    with psycopg.connect(db_url) as conn:
+        row = conn.execute(
+            "SELECT model_used, input_tokens, output_tokens, latency_ms FROM steps WHERE task_id = %s",
+            (t_id,),
+        ).fetchone()
+    assert row == ("openrouter:z-ai/glm-5.3:free", 30, 8, 42)
+
+    # 2. Account-level OpenRouter 429 (detected via error.metadata.limit_source or X-RateLimit-Remaining: 0)
+    #    skips ALL remaining openrouter:* fallbacks and jumps straight to gemini.
+    account_calls: list[str] = []
+
+    def make_429_client(limit_body: dict, extra_headers: dict[str, str] | None = None) -> httpx.Client:
+        def handler(request: httpx.Request) -> httpx.Response:
+            req_model = json.loads(request.content.decode("utf-8"))["model"]
+            account_calls.append(f"openrouter:{req_model}")
+            return httpx.Response(429, headers=extra_headers or {}, json=limit_body)
+        return httpx.Client(transport=httpx.MockTransport(handler))
+
+    with make_429_client(
+        {"error": {"code": 429, "message": "Free limit", "metadata": {"limit_source": "openrouter_free_tier_per_minute"}}},
+        {"X-RateLimit-Remaining": "0", "Retry-After": "15"},
+    ) as limit_client:
+        def account_factory(provider: str, model: str):
+            if provider == "openrouter":
+                return OpenRouterProvider("fake-key", model, client=limit_client)
+            if provider == "groq":
+                return None
+            class _GeminiStub:
+                def decide(self, *args, **kwargs):
+                    account_calls.append(f"{provider}:{model}")
+                    return Action(snapshot_id="s1", action="click", element_id=1), Usage(model_used=f"{provider}:{model}")
+            return _GeminiStub()
+
+        router_acct = FallbackLLMRouter(
+            primary=("openrouter", "nvidia/nemotron-3.5-super-vl:free"),
+            fallbacks=[
+                ("openrouter", "z-ai/glm-5.3:free"),
+                ("openrouter", "recursive/flint-v1.1:free"),
+                ("groq", "openai/gpt-oss-120b"),
+                ("gemini", "gemini-4-hydrogen"),
+            ],
+            provider_factory=account_factory,
+        )
+        _, usage = router_acct.decide("Goal", page, [], None, [])
+        assert usage.model_used == "gemini:gemini-4-hydrogen"
+        assert account_calls == [
+            "openrouter:nvidia/nemotron-3.5-super-vl:free",
+            "gemini:gemini-4-hydrogen",
+        ]
+
+    # 3. Exhausted chain returns HTTP 429 pause_reason="rate_limited" with shortest Retry-After.
+    def exhausted_factory(provider: str, model: str):
+        class _Limited:
+            def decide(self, *args, **kwargs):
+                retry = 25 if model == "a" else 7
+                raise ProviderRateLimitError(provider, model, 503, account_level=False, retry_after_seconds=retry)
+        return _Limited()
+
+    exhausted_router = FallbackLLMRouter(
+        primary=("openrouter", "a"),
+        fallbacks=[("openrouter", "b")],
+        provider_factory=exhausted_factory,
+    )
+    ex_client, _ = _make_client(db_url, exhausted_router)
+    t_ex = UUID(ex_client.post("/tasks", json={"goal": "Exhausted", "mode": "guide"}, headers=VALID_HEADERS).json()["task_id"])
+    created_tasks.append(t_ex)
+    ex_req = str(uuid4())
+    ex_resp = ex_client.post(f"/tasks/{t_ex}/step", json={"request_id": ex_req, "mode": "guide", "page": _sample_page()}, headers=VALID_HEADERS)
+    assert ex_resp.status_code == 429
+    assert ex_resp.headers.get("retry-after") == "7"
+    assert ex_resp.json()["pause_reason"] == "rate_limited"
+    assert ex_resp.json()["retry_after_seconds"] == 7
+
+    # 4. Schema validation error retries on the SAME primary model, never falling back.
+    schema_calls: list[str] = []
+
+    def schema_factory(provider: str, model: str):
+        class _BadSchema:
+            def decide(self, *args, **kwargs):
+                schema_calls.append(f"{provider}:{model}")
+                return '{"snapshot_id":"s1","action":"hover","element_id":1}', Usage(model_used=f"{provider}:{model}")
+        return _BadSchema()
+
+    schema_router = FallbackLLMRouter(
+        primary=("openrouter", "nvidia/nemotron-3.5-super-vl:free"),
+        fallbacks=[("openrouter", "z-ai/glm-5.3:free")],
+        provider_factory=schema_factory,
+    )
+    sc_client, _ = _make_client(db_url, schema_router)
+    t_sc = UUID(sc_client.post("/tasks", json={"goal": "Bad schema", "mode": "guide"}, headers=VALID_HEADERS).json()["task_id"])
+    created_tasks.append(t_sc)
+    sc_resp = sc_client.post(f"/tasks/{t_sc}/step", json={"request_id": str(uuid4()), "mode": "guide", "page": _sample_page()}, headers=VALID_HEADERS)
+    assert sc_resp.status_code == 422
+    assert sc_resp.json()["failure_reason"] == "model_error"
+    assert schema_calls == [
+        "openrouter:nvidia/nemotron-3.5-super-vl:free",
+        "openrouter:nvidia/nemotron-3.5-super-vl:free",
+    ]

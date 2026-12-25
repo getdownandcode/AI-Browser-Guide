@@ -24,7 +24,7 @@ class LLMProvider(Protocol):
         profile_keys: list[str],
         *,
         retry_error: str | None = None,
-    ) -> tuple[Action, Usage]: ...
+    ) -> tuple[Action | str, Usage]: ...
 
 
 class FakeLLMProvider:

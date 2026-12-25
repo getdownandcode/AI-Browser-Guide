@@ -9,6 +9,12 @@ from fastapi.responses import JSONResponse
 from app.config import Settings, load_settings
 from app.engine import AgentEngine, ConflictError, ModelOutputError, TaskNotFoundError
 from app.llm import FakeLLMProvider, LLMProvider
+from app.providers import (
+    FallbackLLMRouter,
+    OpenRouterProvider,
+    RateLimitExhaustedError,
+    parse_fallback_chain,
+)
 from app.models import (
     CreateTaskRequest,
     CreateTaskResponse,
@@ -34,10 +40,22 @@ def create_app(
         provider = llm_provider
     elif resolved_settings.llm_provider == "fake":
         provider = FakeLLMProvider()
+    elif resolved_settings.llm_provider == "openrouter":
+        def _build_provider(name: str, model: str) -> LLMProvider | None:
+            if name == "openrouter" and resolved_settings.openrouter_api_key:
+                return OpenRouterProvider(resolved_settings.openrouter_api_key, model)
+            # Groq and Gemini adapters land in Ticket 11; skip until then.
+            return None
+
+        provider = FallbackLLMRouter(
+            primary=("openrouter", resolved_settings.llm_model),
+            fallbacks=parse_fallback_chain(resolved_settings.llm_fallbacks),
+            provider_factory=_build_provider,
+        )
     else:
         raise RuntimeError(
             f"LLM_PROVIDER={resolved_settings.llm_provider!r} is not implemented yet "
-            "(Ticket 08 supports 'fake'; OpenRouter/Groq/Gemini land in Tickets 10-11)."
+            "(Ticket 10 supports 'openrouter' and 'fake'; Groq/Gemini land in Ticket 11)."
         )
 
     engine = AgentEngine(resolved_settings.database_url, provider)
@@ -81,6 +99,21 @@ def create_app(
             return JSONResponse(
                 status_code=422,
                 content={"detail": str(exc), "failure_reason": "model_error"},
+            )
+        except RateLimitExhaustedError as exc:
+            headers = (
+                {"Retry-After": str(exc.retry_after_seconds)}
+                if exc.retry_after_seconds is not None
+                else None
+            )
+            return JSONResponse(
+                status_code=429,
+                headers=headers,
+                content={
+                    "detail": str(exc),
+                    "pause_reason": "rate_limited",
+                    "retry_after_seconds": exc.retry_after_seconds,
+                },
             )
 
     @app.post("/tasks/{task_id}/end", response_model=EndTaskResponse)

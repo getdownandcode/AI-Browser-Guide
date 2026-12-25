@@ -9,6 +9,7 @@ import psycopg
 from psycopg.errors import UniqueViolation
 
 from app.llm import LLMProvider
+from app.providers import RateLimitExhaustedError
 from app.models import (
     Action,
     CreateTaskRequest,
@@ -149,6 +150,8 @@ class AgentEngine:
                         if existing_action is None:
                             if existing_error == "model_error":
                                 raise ModelOutputError("model_error (stored result for request_id)")
+                            if existing_error == "rate_limited":
+                                raise RateLimitExhaustedError(None, "rate_limited (stored result for request_id)")
                             raise ConflictError("request_id is already in flight")
                         return _Reservation(
                             replay=StepResponse(
@@ -207,6 +210,8 @@ class AgentEngine:
                         )
                     if existing[3] == "model_error":
                         raise ModelOutputError("model_error (stored result for request_id)") from None
+                    if existing[3] == "rate_limited":
+                        raise RateLimitExhaustedError(None, "rate_limited (stored result for request_id)") from None
                 raise ConflictError("request_id conflict") from None
 
     def step(self, task_id: UUID, request: StepRequest) -> StepResponse:
@@ -229,14 +234,26 @@ class AgentEngine:
         last_model_used: str | None = None
 
         for attempt in range(MAX_VALIDATION_ATTEMPTS):
-            raw_action, usage = self._llm.decide(
-                goal=reservation.goal,
-                page=request.page,
-                history=history,
-                user_reply=request.user_reply,
-                profile_keys=profile_keys,
-                retry_error=retry_error if attempt > 0 else None,
-            )
+            try:
+                raw_action, usage = self._llm.decide(
+                    goal=reservation.goal,
+                    page=request.page,
+                    history=history,
+                    user_reply=request.user_reply,
+                    profile_keys=profile_keys,
+                    retry_error=retry_error if attempt > 0 else None,
+                )
+            except RateLimitExhaustedError:
+                self._record_step_error(
+                    request.request_id,
+                    task_id,
+                    "rate_limited",
+                    last_model_used,
+                    total_latency_ms,
+                    total_input_tokens,
+                    total_output_tokens,
+                )
+                raise
             last_model_used = usage.model_used
             total_latency_ms += usage.latency_ms
             total_input_tokens += usage.input_tokens
@@ -251,9 +268,10 @@ class AgentEngine:
                 retry_error = f"{exc.code}: {exc}"
 
         if validated_action is None:
-            self._record_model_error(
+            self._record_step_error(
                 request.request_id,
                 task_id,
+                "model_error",
                 last_model_used,
                 total_latency_ms,
                 total_input_tokens,
@@ -301,10 +319,11 @@ class AgentEngine:
 
         return StepResponse(step=reservation.step, action=validated_action)
 
-    def _record_model_error(
+    def _record_step_error(
         self,
         request_id: UUID,
         task_id: UUID,
+        error_code: str,
         model_used: str | None,
         latency_ms: int,
         input_tokens: int,
@@ -317,13 +336,13 @@ class AgentEngine:
                     UPDATE steps
                     SET model_used = %s,
                         success = FALSE,
-                        error = 'model_error',
+                        error = %s,
                         latency_ms = %s,
                         input_tokens = %s,
                         output_tokens = %s
                     WHERE request_id = %s AND task_id = %s
                     """,
-                    (model_used, latency_ms, input_tokens, output_tokens, request_id, task_id),
+                    (model_used, error_code, latency_ms, input_tokens, output_tokens, request_id, task_id),
                 )
             conn.commit()
 
