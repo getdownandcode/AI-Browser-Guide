@@ -1774,3 +1774,144 @@ test("fetchStepWithRetry retries once with same request_id on network/502/503/50
   assert.equal(paused429.nextState.pause_reason, "rate_limited");
   assert.equal(paused429.nextState.last_error, null);
 });
+
+test("WORKER_RESTART pauses running tasks without replay and re-reads waiting_user dropping pending_confirm", () => {
+  const runningState = {
+    ...INITIAL_TASK_SESSION,
+    task_id: "t-restart",
+    tab_id: 10,
+    status: "running",
+    run_id: 4,
+    request_id: "req-old",
+  };
+  const recoveredRunning = reduceTask(runningState, { type: "WORKER_RESTART" });
+  assert.equal(recoveredRunning.nextState.status, "paused");
+  assert.equal(recoveredRunning.nextState.pause_reason, "worker_restart");
+  assert.equal(recoveredRunning.nextState.request_id, null);
+  assert.equal(recoveredRunning.nextState.run_id, 5);
+  assert.ok(recoveredRunning.effects.some((e) => e.type === "ABORT_FETCH"));
+  assert.ok(recoveredRunning.effects.some((e) => e.type === "CLEAR_CURSOR"));
+  assert.equal(
+    recoveredRunning.effects.some((e) => e.type === "REQUEST_STEP" || e.type === "SHOW_GUIDE"),
+    false,
+  );
+  // Resuming after restart asks for a fresh step (new request_id).
+  const resumed = reduceTask(recoveredRunning.nextState, { type: "RESUME" });
+  assert.equal(resumed.nextState.status, "running");
+  assert.equal(resumed.nextState.request_id, null);
+  assert.ok(resumed.effects.some((e) => e.type === "REQUEST_STEP"));
+
+  const waitingState = {
+    ...INITIAL_TASK_SESSION,
+    task_id: "t-wait",
+    tab_id: 12,
+    status: "waiting_user",
+    reason: "safety",
+    run_id: 6,
+    pending_confirm: {
+      run_id: 6,
+      snapshot_id: "s1",
+      element_id: 2,
+      url: "https://example.com",
+      fingerprint: "button|submit",
+    },
+  };
+  const recoveredWaiting = reduceTask(waitingState, { type: "WORKER_RESTART" });
+  assert.equal(recoveredWaiting.nextState.status, "waiting_user");
+  assert.equal(recoveredWaiting.nextState.reason, "safety");
+  assert.equal(recoveredWaiting.nextState.pending_confirm, null);
+  assert.ok(
+    recoveredWaiting.effects.some(
+      (e) => e.type === "REINJECT_AND_READ" && e.tab_id === 12,
+    ),
+  );
+});
+
+test("tab switch waits/resumes, popup follows openerTabId, tab close ends task, restricted URL pauses", () => {
+  const running = {
+    ...INITIAL_TASK_SESSION,
+    task_id: "t-tabs",
+    tab_id: 1,
+    status: "running",
+    run_id: 1,
+  };
+
+  // Switching away waits and aborts in-flight work; switching back resumes.
+  const away = reduceTask(running, { type: "TAB_SWITCHED", active_tab_id: 99 });
+  assert.equal(away.nextState.waiting_for_tab_focus, true);
+  assert.ok(away.effects.some((e) => e.type === "ABORT_FETCH"));
+  const back = reduceTask(away.nextState, { type: "TAB_SWITCHED", active_tab_id: 1 });
+  assert.equal(back.nextState.waiting_for_tab_focus, false);
+  assert.ok(back.effects.some((e) => e.type === "REQUEST_STEP"));
+
+  // Popup opened by task tab becomes tracked tab; closing popup returns to opener.
+  const unrelated = reduceTask(back.nextState, {
+    type: "TAB_CREATED",
+    tab_id: 50,
+    opener_tab_id: 77,
+  });
+  assert.equal(unrelated.nextState.tab_id, 1);
+
+  const popupOpened = reduceTask(back.nextState, {
+    type: "TAB_CREATED",
+    tab_id: 2,
+    opener_tab_id: 1,
+  });
+  assert.equal(popupOpened.nextState.tab_id, 2);
+  assert.deepEqual(popupOpened.nextState.tab_stack, [1]);
+  assert.ok(popupOpened.effects.some((e) => e.type === "CLEAR_CURSOR" && e.tab_id === 1));
+
+  // Mid-task restricted URL pauses with restricted_page.
+  const restricted = reduceTask(popupOpened.nextState, {
+    type: "TAB_NAVIGATED",
+    tab_id: 2,
+    is_restricted: true,
+  });
+  assert.equal(restricted.nextState.status, "paused");
+  assert.equal(restricted.nextState.pause_reason, "restricted_page");
+  assert.ok(restricted.effects.some((e) => e.type === "ABORT_FETCH"));
+  assert.ok(restricted.effects.some((e) => e.type === "CLEAR_CURSOR"));
+
+  // Closing popup returns tracking to opener tab 1 (even while paused).
+  const popupClosed = reduceTask(restricted.nextState, { type: "TAB_CLOSED", tab_id: 2 });
+  assert.equal(popupClosed.nextState.tab_id, 1);
+  assert.deepEqual(popupClosed.nextState.tab_stack, []);
+
+  // Closing opener tab when no opener remains fails with tab_closed and emits END_TASK.
+  const closedFinal = reduceTask(popupClosed.nextState, { type: "TAB_CLOSED", tab_id: 1 });
+  assert.equal(closedFinal.nextState.status, "failed");
+  assert.equal(closedFinal.nextState.last_error, "tab_closed");
+  assert.ok(
+    closedFinal.effects.some(
+      (e) =>
+        e.type === "END_TASK" &&
+        e.task_id === "t-tabs" &&
+        e.status === "failed" &&
+        e.failure_reason === "tab_closed",
+    ),
+  );
+
+  // Closing an opener buried in tab_stack cleans it out without losing active popup.
+  const withStack = { ...running, tab_id: 2, tab_stack: [1] };
+  const openerGone = reduceTask(withStack, { type: "TAB_CLOSED", tab_id: 1 });
+  assert.equal(openerGone.nextState.tab_id, 2);
+  assert.deepEqual(openerGone.nextState.tab_stack, []);
+  const thenPopupGone = reduceTask(openerGone.nextState, { type: "TAB_CLOSED", tab_id: 2 });
+  assert.equal(thenPopupGone.nextState.status, "failed");
+  assert.equal(thenPopupGone.nextState.last_error, "tab_closed");
+
+  // Starting a new task while another task is active ends the previous task cleanly.
+  const replaced = reduceTask(running, {
+    type: "START",
+    goal: "Second goal",
+    mode: "do",
+    tab_id: 5,
+  });
+  assert.ok(
+    replaced.effects.some(
+      (e) => e.type === "END_TASK" && e.task_id === "t-tabs" && e.status === "stopped",
+    ),
+  );
+  assert.equal(replaced.nextState.tab_id, 5);
+  assert.deepEqual(replaced.nextState.tab_stack, []);
+});
