@@ -19,6 +19,7 @@ import {
 } from "./core/messages";
 import { isRestrictedUrl } from "./core/restricted-urls";
 import { stripUrlQueryAndFragment } from "./core/page-observer";
+import { canReadTabDocument, isInitialBlankDocument, resolveFocusedTabId } from "./core/tab-lifecycle";
 import {
   INITIAL_TASK_SESSION,
   fetchStepWithRetry,
@@ -44,6 +45,7 @@ let currentState: TaskSessionState = INITIAL_TASK_SESSION;
 let activeFetchAbort: AbortController | null = null;
 let activeNavigationWait: AbortController | null = null;
 let creatingRunId: RunId | null = null;
+let focusEventSequence = 0;
 // Only a genuine Guide step accepts page signals; GUIDE also renders Do warnings.
 let activeGuide: { runId: RunId; tabId: number; snapshotId: string } | null = null;
 let loadedFromSession = false;
@@ -293,7 +295,11 @@ async function verifyConfirmEffect(tabId: number, binding: ConfirmBinding): Prom
     currentState.tab_id === tabId && currentState.run_id === binding.run_id &&
     currentState.status === "waiting_user" && currentState.reason === "safety" &&
     currentState.pending_confirm !== null && sameConfirmBinding(currentState.pending_confirm, binding);
-  const readTab = () => chrome.tabs.get(tabId).catch(() => null);
+  const readTab = async () => {
+    const focusedId = await readFocusedTabId();
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    return tab && { ...tab, active: tab.active && focusedId === tabId };
+  };
   const outcome = await verifyFocusedConfirm(binding, current, readTab, () => sendToTabWithTimeout(
     tabId,
     { type: "CHECK_CONFIRM_TARGET", run_id: binding.run_id, binding },
@@ -330,12 +336,15 @@ type NavigationResult =
   | { kind: "timeout" }
   | { kind: "cancelled" };
 
-/** Wait for loading to finish; a still-pending navigation must never be read. */
-function waitForTabLoad(tab: chrome.tabs.Tab, signal: AbortSignal): Promise<NavigationResult> {
+/** Wait for a readable document, never the temporary blank from a just-opened popup. */
+function waitForTabLoad(
+  tab: chrome.tabs.Tab, awaitingInitialPopup: boolean, signal: AbortSignal,
+): Promise<NavigationResult> {
   const tabId = tab.id;
   if (signal.aborted) return Promise.resolve({ kind: "cancelled" });
   if (tabId === undefined) return Promise.resolve({ kind: "closed" });
-  if (tab.status !== "loading" && !tab.pendingUrl) return Promise.resolve({ kind: "ready", tab });
+  const ready = (candidate: chrome.tabs.Tab): boolean => canReadTabDocument(candidate, awaitingInitialPopup);
+  if (ready(tab)) return Promise.resolve({ kind: "ready", tab });
   return new Promise((resolve) => {
     let finished = false;
     const finish = (result: NavigationResult): void => {
@@ -349,7 +358,7 @@ function waitForTabLoad(tab: chrome.tabs.Tab, signal: AbortSignal): Promise<Navi
     };
     const onAbort = (): void => finish({ kind: "cancelled" });
     const onUpdated = (id: number, _change: chrome.tabs.OnUpdatedInfo, fresh: chrome.tabs.Tab): void => {
-      if (id === tabId && fresh.status !== "loading" && !fresh.pendingUrl) {
+      if (id === tabId && ready(fresh)) {
         finish({ kind: "ready", tab: fresh });
       }
     };
@@ -359,9 +368,7 @@ function waitForTabLoad(tab: chrome.tabs.Tab, signal: AbortSignal): Promise<Navi
     const timer = setTimeout(() => {
       void chrome.tabs.get(tabId).then((fresh) => {
         // Never infer that an in-progress load committed merely because time ran out.
-        finish(fresh.pendingUrl || fresh.status === "loading"
-          ? { kind: "timeout" }
-          : { kind: "ready", tab: fresh });
+        finish(ready(fresh) ? { kind: "ready", tab: fresh } : { kind: "timeout" });
       }, () => finish({ kind: "closed" }));
     }, NAVIGATION_WAIT_MS);
     chrome.tabs.onUpdated.addListener(onUpdated);
@@ -369,7 +376,7 @@ function waitForTabLoad(tab: chrome.tabs.Tab, signal: AbortSignal): Promise<Navi
     signal.addEventListener("abort", onAbort, { once: true });
     // The tab may have finished before the listeners were registered.
     void chrome.tabs.get(tabId).then((fresh) => {
-      if (fresh.status !== "loading" && !fresh.pendingUrl) finish({ kind: "ready", tab: fresh });
+      if (ready(fresh)) finish({ kind: "ready", tab: fresh });
     }, () => finish({ kind: "closed" }));
   });
 }
@@ -416,6 +423,31 @@ function isRunStale(runId: number): boolean {
   return currentState.run_id !== runId || currentState.status !== "running";
 }
 
+function readFocusedTabId(): Promise<number | null> {
+  return resolveFocusedTabId(
+    () => chrome.windows.getLastFocused({ windowTypes: ["normal", "popup"] }),
+    async (windowId) => (await chrome.tabs.query({ active: true, windowId }))[0],
+  );
+}
+
+async function refreshBrowserFocus(): Promise<void> {
+  const sequence = ++focusEventSequence;
+  await recoverOnStartup();
+  const activeTabId = await readFocusedTabId();
+  if (sequence !== focusEventSequence) return;
+  await dispatch({ type: "TAB_SWITCHED", active_tab_id: activeTabId });
+}
+
+async function stepTabIsFocused(runId: RunId, tabId: number): Promise<boolean> {
+  const activeTabId = await readFocusedTabId();
+  if (isRunStale(runId)) return false;
+  if (activeTabId === tabId) return true;
+  await dispatch({ type: "TAB_SWITCHED", active_tab_id: activeTabId });
+  // Do not miss a focus return that overtook this asynchronous query.
+  void refreshBrowserFocus();
+  return false;
+}
+
 function failRun(
   runId: number,
   error: string,
@@ -445,27 +477,17 @@ async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): 
         tabId === null ? "Open a normal http(s) page first." : "Task goal is missing. Start a new task.");
       return;
     }
-    const defer = async (): Promise<void> => {
-      await dispatch({ type: "TAB_SWITCHED", active_tab_id: -1 });
-      // The tab may have regained focus before our deferral was committed.
-      const waiting = () => currentState.tab_id === tabId && currentState.run_id === runId + 1 &&
-        currentState.status === "running" && currentState.waiting_for_tab_focus;
-      if (!waiting()) return;
-      const fresh = await chrome.tabs.get(tabId).catch(() => null);
-      if (!waiting()) return;
-      if (!fresh) await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
-      else if (fresh.active) await dispatch({ type: "TAB_SWITCHED", active_tab_id: tabId });
-    };
     const fetched = await chrome.tabs.get(tabId).catch(() => null);
     if (!current()) return;
     if (!fetched) {
       await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
       return;
     }
-    if (!fetched.active) return await defer();
+    if (!await stepTabIsFocused(runId, tabId) || !current()) return;
     const loading = new AbortController();
     activeNavigationWait = loading;
-    const navigation = await waitForTabLoad(fetched, loading.signal);
+    const awaitingInitialPopup = currentState.pending_initial_popup_ids.includes(tabId);
+    const navigation = await waitForTabLoad(fetched, awaitingInitialPopup, loading.signal);
     if (activeNavigationWait === loading) activeNavigationWait = null;
     if (!current() || navigation.kind === "cancelled") return;
     if (navigation.kind === "closed") {
@@ -476,7 +498,11 @@ async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): 
       await failRun(runId, "timeout", null, "Page navigation has not finished. Wait for the page to open, then restart the task.");
       return;
     }
-    if (!navigation.tab.active) return await defer();
+    if (!await stepTabIsFocused(runId, tabId) || !current()) return;
+    if (awaitingInitialPopup) {
+      await dispatch({ type: "POPUP_READY", run_id: runId, tab_id: tabId });
+      if (!current()) return;
+    }
     const pingResult = await pingTab(navigation.tab, runId);
     if (!current()) return;
 
@@ -486,7 +512,7 @@ async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): 
       await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
       return;
     }
-    if (!fresh.active) return await defer();
+    if (!await stepTabIsFocused(runId, tabId) || !current()) return;
     if (pingResult !== "connected") {
       await failRun(
         runId,
@@ -552,9 +578,11 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
       return;
     }
+    if (!await stepTabIsFocused(runId, tabId)) return;
+    const awaitingInitialPopup = currentState.pending_initial_popup_ids.includes(tabId);
     const controller = new AbortController();
     activeNavigationWait = controller;
-    const navigation = await waitForTabLoad(fetched, controller.signal);
+    const navigation = await waitForTabLoad(fetched, awaitingInitialPopup, controller.signal);
     if (activeNavigationWait === controller) activeNavigationWait = null;
     if (isRunStale(runId)) return;
     if (navigation.kind === "cancelled") return;
@@ -562,14 +590,15 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
       return;
     }
+    if (!await stepTabIsFocused(runId, tabId)) return;
     if (navigation.kind === "timeout") {
       await failRun(runId, "timeout", null, "The new page has not finished navigating. Wait for it to open, then restart the task.");
       return;
     }
     const tab = navigation.tab;
-    if (!tab.active) {
-      await dispatch({ type: "TAB_SWITCHED", active_tab_id: -1 });
-      return;
+    if (awaitingInitialPopup) {
+      await dispatch({ type: "POPUP_READY", run_id: runId, tab_id: tabId });
+      if (isRunStale(runId)) return;
     }
     if (isRestrictedUrl(tab.url)) {
       await dispatch({ type: "RESTRICTED_PAGE", run_id: runId });
@@ -584,6 +613,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     }
     const originalDocument = await identifyDocument(tabId);
     if (isRunStale(runId)) return;
+    if (!await stepTabIsFocused(runId, tabId)) return;
     const beforeRead = await chrome.tabs.get(tabId).catch(() => null);
     if (isRunStale(runId)) return;
     if (!beforeRead) {
@@ -591,8 +621,9 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       return;
     }
     if (!beforeRead.active) {
-      await dispatch({ type: "TAB_SWITCHED", active_tab_id: -1 });
-      return;
+      if (!await stepTabIsFocused(runId, tabId)) return;
+      staleDocument = true;
+      continue;
     }
     if (!originalDocument || beforeRead.pendingUrl || beforeRead.status === "loading" ||
         beforeRead.url !== originalDocument.url) {
@@ -610,6 +641,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     // Never accept a reply from a previous document, even at the same URL.
     const liveDocument = await identifyDocument(tabId);
     if (isRunStale(runId)) return;
+    if (!await stepTabIsFocused(runId, tabId)) return;
     const beforePost = await chrome.tabs.get(tabId).catch(() => null);
     if (isRunStale(runId)) return;
     if (!beforePost) {
@@ -617,8 +649,9 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       return;
     }
     if (!beforePost.active) {
-      await dispatch({ type: "TAB_SWITCHED", active_tab_id: -1 });
-      return;
+      if (!await stepTabIsFocused(runId, tabId)) return;
+      staleDocument = true;
+      continue;
     }
     if (beforePost.pendingUrl || beforePost.status === "loading" || !liveDocument ||
         liveDocument.id !== originalDocument.id || liveDocument.url !== originalDocument.url ||
@@ -658,6 +691,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   }
 
   if (outcome.kind === "aborted" || isRunStale(runId)) return;
+  if (!await stepTabIsFocused(runId, tabId)) return;
 
   if (outcome.kind === "rate_limited") {
     await dispatch({
@@ -732,6 +766,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     (action.action === "type" && action.press_enter === true));
   const safety = check ? await checkActionSafety(tabId, runId, action) : null;
   if (isRunStale(runId)) return;
+  if (!await stepTabIsFocused(runId, tabId)) return;
   const needsWarning = check && safety?.status !== "clear";
   if (needsWarning && mode === "do") {
     const binding = safety?.binding ?? null;
@@ -817,7 +852,8 @@ async function handleReinjectAndReadEffect(runId: number, tabId: number): Promis
   // Recovery may happen during an unrelated activation or an in-progress
   // navigation. Keep the manual fallback available; Continue will wait for
   // the committed active document instead of reading an outgoing one here.
-  if (!current() || !readyToRead(tab)) return;
+  const initialFocus = await readFocusedTabId();
+  if (!current() || initialFocus !== tabId || !readyToRead(tab)) return;
   const pingResult = await pingTab(tab, runId);
   if (pingResult !== "connected" || !current()) return;
 
@@ -829,7 +865,8 @@ async function handleReinjectAndReadEffect(runId: number, tabId: number): Promis
     void dispatch({ type: "TAB_CLOSED", tab_id: tabId });
     return;
   }
-  if (!readyToRead(fresh) || fresh.url !== page.url) return;
+  const liveFocus = await readFocusedTabId();
+  if (!current() || liveFocus !== tabId || !readyToRead(fresh) || fresh.url !== page.url) return;
   // The observation refreshes the content script only. Its element IDs must
   // never be rebound to the plan from before the restart, or sent to the model.
   await observeTab(tabId, runId, `s-${runId}-${currentState.step + 1}`, page.id);
@@ -873,15 +910,21 @@ async function handleTestObserve(
 }
 
 // Browser tab lifecycle listeners (registered synchronously for MV3 wakeups).
-chrome.tabs.onActivated.addListener(({ tabId }) => {
-  void recoverOnStartup().then(() => dispatch({ type: "TAB_SWITCHED", active_tab_id: tabId }));
+chrome.tabs.onActivated.addListener(() => {
+  void refreshBrowserFocus();
+});
+
+chrome.windows.onFocusChanged.addListener(() => {
+  void refreshBrowserFocus();
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
-  if (tab.id === undefined || tab.openerTabId === undefined) return;
-  void recoverOnStartup().then(() =>
-    dispatch({ type: "TAB_CREATED", tab_id: tab.id as number, opener_tab_id: tab.openerTabId as number }),
-  );
+  const { id, openerTabId, url } = tab;
+  if (id === undefined || openerTabId === undefined) return;
+  void dispatch({
+    type: "TAB_CREATED", tab_id: id, opener_tab_id: openerTabId,
+    awaiting_initial_navigation: isInitialBlankDocument(url),
+  });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -892,9 +935,14 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url === undefined && changeInfo.status !== "loading") return;
   const nextUrl = changeInfo.url ?? tab.pendingUrl ?? tab.url;
   if (!nextUrl) return;
-  void recoverOnStartup().then(() => {
-    // A just-opened popup can still show its temporary blank document.
-    if (changeInfo.url === undefined && !tab.pendingUrl && nextUrl === "about:blank") return;
+  void recoverOnStartup().then(async () => {
+    // Only ignore blank updates for the opener-created popup's initial navigation.
+    if (currentState.pending_initial_popup_ids.includes(tabId)) {
+      if (isInitialBlankDocument(nextUrl)) return;
+      if (!isInitialBlankDocument(changeInfo.url)) {
+        await dispatch({ type: "POPUP_READY", tab_id: tabId, run_id: currentState.run_id });
+      }
+    }
     const restricted = isRestrictedUrl(nextUrl);
     if (currentState.status === "waiting_user" &&
         !matchesActiveGuide(tabId, currentState.run_id) &&
@@ -908,10 +956,10 @@ async function handleGuideSignal(
   sender: chrome.runtime.MessageSender,
 ): Promise<void> {
   await recoverOnStartup();
+  if (message.event === "acted" && await readFocusedTabId() !== sender.tab?.id) return;
   if (message.event === "occluded" ||
       !matchesActiveGuide(sender.tab?.id, message.run_id, message.snapshot_id) ||
-      currentState.tab_id !== sender.tab?.id ||
-      (message.event === "acted" && sender.tab?.active === false)) return;
+      currentState.tab_id !== sender.tab?.id) return;
   await dispatch({ type: "USER_ACTED", run_id: message.run_id, snapshot_id: message.snapshot_id });
 }
 

@@ -19,6 +19,7 @@ export interface TaskSessionState {
   task_id: string | null;
   tab_id: number | null;
   tab_stack: number[];
+  pending_initial_popup_ids: number[];
   waiting_for_tab_focus: boolean;
   goal: string | null;
   mode: Mode;
@@ -91,8 +92,9 @@ export type TaskEvent =
   | { type: "RESUME" }
   | { type: "STOP" }
   | { type: "WORKER_RESTART" }
-  | { type: "TAB_SWITCHED"; active_tab_id: number }
-  | { type: "TAB_CREATED"; tab_id: number; opener_tab_id: number }
+  | { type: "TAB_SWITCHED"; active_tab_id: number | null }
+  | { type: "TAB_CREATED"; tab_id: number; opener_tab_id: number; awaiting_initial_navigation?: boolean }
+  | { type: "POPUP_READY"; run_id: number; tab_id: number }
   | { type: "TAB_CLOSED"; tab_id: number }
   | { type: "TAB_NAVIGATED"; tab_id: number; is_restricted: boolean }
   | { type: "RESTRICTED_PAGE"; run_id: number }
@@ -116,6 +118,7 @@ export const INITIAL_TASK_SESSION: TaskSessionState = {
   task_id: null,
   tab_id: null,
   tab_stack: [],
+  pending_initial_popup_ids: [],
   waiting_for_tab_focus: false,
   goal: null,
   mode: "guide",
@@ -644,6 +647,9 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
     case "TAB_CREATED": {
       if (!isActiveStatus(state.status) || state.tab_id === null) return noop(state);
       if (event.opener_tab_id !== state.tab_id) return noop(state);
+      const pendingPopupIds = event.awaiting_initial_navigation
+        ? [...state.pending_initial_popup_ids, event.tab_id]
+        : state.pending_initial_popup_ids;
       if (state.pending_confirm) {
         const result = discardConfirm(state);
         return {
@@ -651,6 +657,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
             ...result.nextState,
             tab_id: event.tab_id,
             tab_stack: [...state.tab_stack, state.tab_id],
+            pending_initial_popup_ids: pendingPopupIds,
             waiting_for_tab_focus: false,
           },
           effects: result.effects.map((effect) => effect.type === "CLEAR_CURSOR"
@@ -678,6 +685,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           } : {}),
           tab_id: event.tab_id,
           tab_stack: [...state.tab_stack, oldTabId],
+          pending_initial_popup_ids: pendingPopupIds,
           waiting_for_tab_focus: false,
           request_id: null,
           run_id: nextRunId,
@@ -687,14 +695,28 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
       };
     }
 
+    case "POPUP_READY": {
+      if (state.run_id !== event.run_id || state.tab_id !== event.tab_id ||
+          !state.pending_initial_popup_ids.includes(event.tab_id)) return noop(state);
+      return {
+        nextState: {
+          ...state,
+          pending_initial_popup_ids: state.pending_initial_popup_ids.filter((id) => id !== event.tab_id),
+        },
+        effects: [{ type: "PERSIST" }],
+      };
+    }
+
     case "TAB_CLOSED": {
       if (!isActiveStatus(state.status) || state.tab_id === null) return noop(state);
+      const pendingPopupIds = state.pending_initial_popup_ids.filter((id) => id !== event.tab_id);
       if (event.tab_id !== state.tab_id) {
         if (!state.tab_stack.includes(event.tab_id)) return noop(state);
         return {
           nextState: {
             ...state,
             tab_stack: state.tab_stack.filter((id) => id !== event.tab_id),
+            pending_initial_popup_ids: pendingPopupIds,
           },
           effects: [{ type: "PERSIST" }],
         };
@@ -709,6 +731,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
               ...result.nextState,
               tab_id: openerTabId,
               tab_stack: remainingStack,
+              pending_initial_popup_ids: pendingPopupIds,
               waiting_for_tab_focus: false,
             },
             effects: result.effects,
@@ -733,6 +756,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
             } : {}),
             tab_id: openerTabId,
             tab_stack: remainingStack,
+            pending_initial_popup_ids: pendingPopupIds,
             waiting_for_tab_focus: false,
             request_id: null,
             run_id: nextRunId,
@@ -757,6 +781,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           ...state,
           tab_id: null,
           tab_stack: [],
+          pending_initial_popup_ids: [],
           waiting_for_tab_focus: false,
           status: "failed",
           reason: null,

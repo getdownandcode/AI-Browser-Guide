@@ -85,7 +85,7 @@ type ConfirmCheckOutcome = "valid" | "stale" | "inactive" | "tab_closed" | "canc
 export async function verifyFocusedConfirm(
   binding: ConfirmBinding,
   current: () => boolean,
-  readTab: () => Promise<{ active: boolean; url?: string } | null>,
+  readTab: () => Promise<{ active: boolean; url?: string; pendingUrl?: string; status?: string } | null>,
   checkTarget: () => Promise<boolean>,
 ): Promise<ConfirmCheckOutcome> {
   if (!current()) return "cancelled";
@@ -93,7 +93,7 @@ export async function verifyFocusedConfirm(
   if (!current()) return "cancelled";
   if (!before) return "tab_closed";
   if (!before.active) return "inactive";
-  if (before.url !== binding.url) return "stale";
+  if (before.url !== binding.url || before.pendingUrl || before.status === "loading") return "stale";
 
   const valid = await checkTarget();
   if (!current()) return "cancelled";
@@ -103,5 +103,6 @@ export async function verifyFocusedConfirm(
   if (!current()) return "cancelled";
   if (!after) return "tab_closed";
   if (!after.active) return "inactive";
-  return valid && after.url === binding.url ? "valid" : "stale";
+  return valid && after.url === binding.url && !after.pendingUrl && after.status !== "loading"
+    ? "valid" : "stale";
 }

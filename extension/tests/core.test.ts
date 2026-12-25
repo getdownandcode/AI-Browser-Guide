@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { isRestrictedUrl } from "../src/core/restricted-urls.ts";
+import { canReadTabDocument, resolveFocusedTabId } from "../src/core/tab-lifecycle.ts";
 import {
   confirmFingerprint,
   implicitSubmission,
@@ -2286,4 +2287,58 @@ test("tab switch waits/resumes, popup follows openerTabId, tab close ends task, 
   );
   assert.equal(replaced.nextState.tab_id, 5);
   assert.deepEqual(replaced.nextState.tab_stack, []);
+});
+
+test("only a newly tracked opener popup defers its first complete blank document", () => {
+  const blank = { url: "about:blank", status: "complete" };
+  const local = { url: "https://example.test/popup", status: "complete" };
+  assert.equal(canReadTabDocument(blank, true), false);
+  assert.equal(canReadTabDocument({ status: "complete" }, true), false);
+  assert.equal(canReadTabDocument({ ...blank, pendingUrl: local.url }, true), false);
+  assert.equal(canReadTabDocument({ ...local, status: "loading" }, true), false);
+  assert.equal(canReadTabDocument(local, true), true);
+  // Ordinary later about:blank still reaches the normal restricted-URL check.
+  assert.equal(canReadTabDocument(blank, false), true);
+  assert.equal(isRestrictedUrl(blank.url), true);
+
+  const running = { ...INITIAL_TASK_SESSION, tab_id: 1, status: "running", run_id: 2 };
+  const opened = reduceTask(running, {
+    type: "TAB_CREATED", tab_id: 3, opener_tab_id: 1, awaiting_initial_navigation: true,
+  }).nextState;
+  assert.deepEqual(opened.pending_initial_popup_ids, [3]);
+  assert.deepEqual(reduceTask(opened, { type: "POPUP_READY", run_id: 2, tab_id: 3 }).effects, []);
+  assert.deepEqual(reduceTask(opened, { type: "POPUP_READY", run_id: 3, tab_id: 3 }).nextState.pending_initial_popup_ids, []);
+  assert.deepEqual(reduceTask(opened, { type: "TAB_CLOSED", tab_id: 3 }).nextState.pending_initial_popup_ids, []);
+});
+
+test("only the active tab in the currently focused browser window qualifies", async () => {
+  let focused = 7;
+  const getFocusedWindow = async () => ({ id: focused, focused: focused !== 0 });
+  const getActiveTab = async (windowId: number) => ({ id: windowId * 10 });
+  assert.equal(await resolveFocusedTabId(getFocusedWindow, getActiveTab), 70);
+  focused = 8;
+  assert.equal(await resolveFocusedTabId(getFocusedWindow, getActiveTab), 80);
+  focused = 7;
+  assert.equal(await resolveFocusedTabId(getFocusedWindow, getActiveTab), 70, "window focus alone restores the task tab");
+  assert.equal(await resolveFocusedTabId(getFocusedWindow, async (windowId) => {
+    focused = 8;
+    return { id: windowId * 10 };
+  }), null, "ignore a target sampled from a window that lost focus");
+  focused = 0;
+  assert.equal(await resolveFocusedTabId(getFocusedWindow, getActiveTab), null);
+});
+
+test("Confirm goes stale if navigation starts before or during the live target check", async () => {
+  const url = "https://example.test/confirm";
+  const binding = { run_id: 2, snapshot_id: "s1", element_id: 1, url, fingerprint: "f" };
+  const initial = { active: true, url, status: "complete" };
+  const navigating = { ...initial, pendingUrl: url, status: "loading" };
+  assert.equal(await verifyFocusedConfirm(binding, () => true, async () => navigating, async () => {
+    assert.fail("must not check an outgoing document");
+  }), "stale");
+  let next = initial;
+  assert.equal(await verifyFocusedConfirm(binding, () => true, async () => next, async () => {
+    next = navigating;
+    return true;
+  }), "stale");
 });
