@@ -8,6 +8,7 @@ import type {
   WorkerToPanelMessage,
 } from "./core/messages";
 import {
+  isAction,
   isTrustedExtensionSender,
   validateMessage,
   validateMessageForRun,
@@ -229,12 +230,6 @@ async function observeTab(
   });
 }
 
-function isActionRecord(value: unknown): value is Action {
-  if (typeof value !== "object" || value === null) return false;
-  const candidate = value as Record<string, unknown>;
-  return typeof candidate.snapshot_id === "string" && typeof candidate.action === "string";
-}
-
 function formatStepEntry(step: number, action: Action, page: PageState): string {
   const target =
     action.element_id != null
@@ -345,7 +340,7 @@ async function handleSingleStepStart(
         message: "Rate limited by LLM providers. Wait and try again.",
         ui_log: [`Started: ${goal}`, "Paused: rate_limited"],
         pending_confirm: null,
-        last_error: "timeout",
+        last_error: null,
       });
     }
     if (stepResp.status === 422) {
@@ -355,7 +350,7 @@ async function handleSingleStepStart(
       return fail("backend_error", `Backend /step returned HTTP ${stepResp.status}.`);
     }
     const stepData = (await stepResp.json()) as { step?: unknown; action?: unknown };
-    if (typeof stepData.step !== "number" || !isActionRecord(stepData.action)) {
+    if (typeof stepData.step !== "number" || !isAction(stepData.action)) {
       return fail("backend_error", "Backend /step returned an invalid payload.");
     }
     step = stepData.step;

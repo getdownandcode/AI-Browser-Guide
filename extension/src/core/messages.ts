@@ -545,7 +545,7 @@ function isOneOf<T extends string>(value: unknown, allowed: readonly T[]): value
   return typeof value === "string" && (allowed as readonly string[]).includes(value);
 }
 
-function isAction(value: unknown): value is Action {
+export function isAction(value: unknown): value is Action {
   if (!isRecord(value)) {
     return false;
   }

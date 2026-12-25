@@ -38,6 +38,17 @@ const INITIAL_TASK: TaskSnapshot = {
   last_error: null,
 };
 
+function toTaskSnapshot(
+  msg: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>,
+): TaskSnapshot {
+  return {
+    status: msg.status,
+    message: msg.message,
+    ui_log: msg.ui_log,
+    last_error: msg.last_error,
+  };
+}
+
 const MODES: ReadonlyArray<{ value: Mode; label: string }> = [
   { value: "guide", label: "Guide" },
   { value: "do", label: "Do" },
@@ -106,27 +117,22 @@ export function App() {
       if (!isTrustedExtensionSender(sender, chrome.runtime.id)) return;
       const validated = validateMessage(message);
       if (validated.ok && validated.message.type === "STATE_UPDATED") {
-        setTaskState({
-          status: validated.message.status,
-          message: validated.message.message,
-          ui_log: validated.message.ui_log,
-          last_error: validated.message.last_error,
-        });
+        panelRunSequence = Math.max(panelRunSequence, validated.message.run_id);
+        setTaskState(toTaskSnapshot(validated.message));
       }
     };
     chrome.runtime.onMessage.addListener(onMessage);
-    void sendPanelMessage({ type: "GET_STATE", run_id: nextRunId() }, "STATE_UPDATED").then(
-      (saved) => {
-        if (!saved) return;
-        panelRunSequence = Math.max(panelRunSequence, saved.run_id);
-        setTaskState({
-          status: saved.status,
-          message: saved.message,
-          ui_log: saved.ui_log,
-          last_error: saved.last_error,
-        });
-      },
-    );
+    // Do NOT check run_id on GET_STATE: the worker's saved state holds the authoritative run_id.
+    const getStateRequest: PanelToWorkerMessage = { type: "GET_STATE", run_id: nextRunId() };
+    void chrome.runtime
+      .sendMessage(getStateRequest)
+      .then((response: unknown) => {
+        const validated = validateMessage(response);
+        if (!validated.ok || validated.message.type !== "STATE_UPDATED") return;
+        panelRunSequence = Math.max(panelRunSequence, validated.message.run_id);
+        setTaskState(toTaskSnapshot(validated.message));
+      })
+      .catch((error) => console.error("GET_STATE request failed:", error));
     return () => chrome.runtime.onMessage.removeListener(onMessage);
   }, []);
 
@@ -140,12 +146,7 @@ export function App() {
         "STATE_UPDATED",
       );
       if (response) {
-        setTaskState({
-          status: response.status,
-          message: response.message,
-          ui_log: response.ui_log,
-          last_error: response.last_error,
-        });
+        setTaskState(toTaskSnapshot(response));
       } else {
         setTaskState({
           status: "failed",
