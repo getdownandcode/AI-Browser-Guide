@@ -30,6 +30,11 @@ import {
   validateMessage,
   validateMessageForRun,
 } from "../src/core/messages.ts";
+import {
+  INITIAL_TASK_SESSION,
+  fetchStepWithRetry,
+  reduceTask,
+} from "../src/core/task-controller.ts";
 
 test("isRestrictedUrl allows ordinary http(s) web pages", () => {
   const allowed = [
@@ -1503,4 +1508,257 @@ test("observe maps hidden file inputs to their visible label or sibling trigger 
   assert.equal(cancelItem.in_viewport, false);
   assert.equal(result.elementMap.get(cancelItem.id)?.deref(), cancelFile);
   assert.equal(result.triggerMap.get(cancelItem.id), undefined);
+});
+
+test("reduceTask enforces docs/behavior.md transitions, Pause/Resume, Stop finality, and SET_MODE", () => {
+  assert.equal("history" in INITIAL_TASK_SESSION, false);
+
+  const started = reduceTask(INITIAL_TASK_SESSION, {
+    type: "START",
+    goal: "Book bus",
+    mode: "guide",
+    tab_id: 7,
+  });
+  assert.equal(started.nextState.status, "running");
+  assert.equal(started.nextState.run_id, 1);
+  assert.ok(started.effects.some((e) => e.type === "CREATE_TASK"));
+
+  const created = reduceTask(started.nextState, {
+    type: "TASK_CREATED",
+    run_id: 1,
+    task_id: "t-1",
+  });
+  assert.equal(created.nextState.task_id, "t-1");
+  assert.ok(created.effects.some((e) => e.type === "REQUEST_STEP" && e.mode === "guide"));
+
+  // SET_MODE takes effect on the next REQUEST_STEP without aborting current run.
+  const switched = reduceTask(created.nextState, { type: "SET_MODE", mode: "do" });
+  assert.equal(switched.nextState.mode, "do");
+  assert.equal(switched.nextState.run_id, 1);
+
+  const guided = reduceTask(switched.nextState, {
+    type: "GUIDE_STEP",
+    run_id: 1,
+    step: 1,
+    action: { snapshot_id: "s1", action: "click", element_id: 1, reason: "Click From" },
+    amber_warning: false,
+    message: "Click From",
+    log_entry: "Step 1: click",
+  });
+  assert.equal(guided.nextState.status, "waiting_user");
+  assert.equal(guided.nextState.reason, "guide_action");
+  assert.ok(guided.effects.some((e) => e.type === "SHOW_GUIDE"));
+
+  // Pause is resumable and increments run_id + clears cursor + aborts fetch.
+  const paused = reduceTask(guided.nextState, { type: "PAUSE" });
+  assert.equal(paused.nextState.status, "paused");
+  assert.equal(paused.nextState.pause_reason, "user");
+  assert.equal(paused.nextState.run_id, 2);
+  assert.ok(paused.effects.some((e) => e.type === "ABORT_FETCH"));
+  assert.ok(paused.effects.some((e) => e.type === "CLEAR_CURSOR"));
+
+  const resumed = reduceTask(paused.nextState, { type: "RESUME" });
+  assert.equal(resumed.nextState.status, "running");
+  assert.equal(resumed.nextState.pause_reason, null);
+  assert.equal(resumed.nextState.request_id, null);
+  assert.equal(resumed.nextState.run_id, 3);
+  assert.ok(resumed.effects.some((e) => e.type === "REQUEST_STEP" && e.mode === "do"));
+
+  // Reject x2 in a row pauses with pause_reason: user.
+  const safety1 = reduceTask(resumed.nextState, {
+    type: "SAFETY_STOP",
+    run_id: 3,
+    step: 2,
+    action: { snapshot_id: "s2", action: "click", element_id: 2 },
+    message: "Confirm submit?",
+    pending_confirm: null,
+    log_entry: "Safety stop 1",
+  });
+  const rej1 = reduceTask(safety1.nextState, {
+    type: "CONFIRM",
+    run_id: 3,
+    decision: "reject",
+  });
+  assert.equal(rej1.nextState.status, "running");
+  assert.equal(rej1.nextState.reject_streak, 1);
+  const safety2 = reduceTask(rej1.nextState, {
+    type: "SAFETY_STOP",
+    run_id: rej1.nextState.run_id,
+    step: 3,
+    action: { snapshot_id: "s3", action: "click", element_id: 2 },
+    message: "Confirm again?",
+    pending_confirm: null,
+    log_entry: "Safety stop 2",
+  });
+  const rej2 = reduceTask(safety2.nextState, {
+    type: "CONFIRM",
+    run_id: safety2.nextState.run_id,
+    decision: "reject",
+  });
+  assert.equal(rej2.nextState.status, "paused");
+  assert.equal(rej2.nextState.pause_reason, "user");
+
+  // Stop is final: subsequent RESUME, CONTINUE, and stale GUIDE_STEP are ignored.
+  const stopped = reduceTask(rej2.nextState, { type: "STOP" });
+  assert.equal(stopped.nextState.status, "stopped");
+  assert.ok(stopped.effects.some((e) => e.type === "END_TASK" && e.status === "stopped"));
+  assert.deepEqual(reduceTask(stopped.nextState, { type: "RESUME" }).effects, []);
+  assert.deepEqual(
+    reduceTask(stopped.nextState, { type: "CONTINUE", run_id: stopped.nextState.run_id }).effects,
+    [],
+  );
+  assert.deepEqual(
+    reduceTask(stopped.nextState, {
+      type: "GUIDE_STEP",
+      run_id: stopped.nextState.run_id,
+      step: 9,
+      action: { snapshot_id: "s9", action: "click", element_id: 1 },
+      amber_warning: false,
+      message: null,
+      log_entry: "late",
+    }).effects,
+    [],
+  );
+});
+
+test("Stop race aborts in-flight fetch, drops late response, and emits no cursor effect", async () => {
+  let state = reduceTask(INITIAL_TASK_SESSION, {
+    type: "START",
+    goal: "Slow step",
+    mode: "guide",
+    tab_id: 1,
+  }).nextState;
+  const startRunId = state.run_id;
+  const controller = new AbortController();
+
+  let resolveFetch;
+  const slowFetch = (_url, init) =>
+    new Promise((resolve, reject) => {
+      init.signal.addEventListener("abort", () => {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+      resolveFetch = () =>
+        resolve(new Response(JSON.stringify({ step: 1, action: { snapshot_id: "s1", action: "click", element_id: 1 } }), { status: 200 }));
+    });
+
+  const pending = fetchStepWithRetry({
+    url: "http://127.0.0.1:8000/tasks/t/step",
+    body: { mode: "guide" },
+    requestId: "req-1",
+    expectedRunId: startRunId,
+    getRunId: () => state.run_id,
+    signal: controller.signal,
+    fetchImpl: slowFetch,
+  });
+
+  // User presses Stop while /step is in flight.
+  const stopped = reduceTask(state, { type: "STOP" });
+  state = stopped.nextState;
+  assert.ok(state.run_id > startRunId);
+  assert.ok(stopped.effects.some((e) => e.type === "ABORT_FETCH"));
+  controller.abort();
+  resolveFetch?.();
+
+  const outcome = await pending;
+  assert.equal(outcome.kind, "aborted");
+  // Even if caller mistakenly dispatched a late GUIDE_STEP with the old run_id, it is dropped.
+  const late = reduceTask(state, {
+    type: "GUIDE_STEP",
+    run_id: startRunId,
+    step: 1,
+    action: { snapshot_id: "s1", action: "click", element_id: 1 },
+    amber_warning: false,
+    message: "Too late",
+    log_entry: "late",
+  });
+  assert.deepEqual(late.effects, []);
+  assert.equal(late.nextState.status, "stopped");
+});
+
+test("fetchStepWithRetry retries once with same request_id on network/502/503/504, handles 429 pause", async () => {
+  // 1. Network error -> retries once with identical request_id -> succeeds.
+  const seenReqIds = [];
+  let calls = 0;
+  const flakyNet = async (_url, init) => {
+    calls += 1;
+    seenReqIds.push(JSON.parse(init.body).request_id);
+    if (calls === 1) throw new TypeError("Failed to fetch");
+    return new Response(JSON.stringify({ step: 1, action: { snapshot_id: "s1", action: "click", element_id: 1 } }), { status: 200 });
+  };
+  const netOutcome = await fetchStepWithRetry({
+    url: "http://127.0.0.1:8000/tasks/t/step",
+    body: { mode: "guide" },
+    requestId: "uuid-same",
+    expectedRunId: 5,
+    getRunId: () => 5,
+    signal: new AbortController().signal,
+    fetchImpl: flakyNet,
+  });
+  assert.equal(netOutcome.kind, "ok");
+  assert.deepEqual(seenReqIds, ["uuid-same", "uuid-same"]);
+
+  // 2. Repeated 503 retries once (2 total) then returns backend_error.
+  let s503Calls = 0;
+  const bad503 = await fetchStepWithRetry({
+    url: "http://127.0.0.1:8000/tasks/t/step",
+    body: { mode: "guide" },
+    requestId: "uuid-503",
+    expectedRunId: 5,
+    getRunId: () => 5,
+    signal: new AbortController().signal,
+    fetchImpl: async () => {
+      s503Calls += 1;
+      return new Response("down", { status: 503 });
+    },
+  });
+  assert.equal(s503Calls, 2);
+  assert.deepEqual(bad503, { kind: "backend_error", status: 503 });
+
+  // 3. 502 with changed run_id does NOT retry.
+  let runId = 5;
+  let abortedCalls = 0;
+  const noRetry = await fetchStepWithRetry({
+    url: "http://127.0.0.1:8000/tasks/t/step",
+    body: { mode: "guide" },
+    requestId: "uuid-502",
+    expectedRunId: 5,
+    getRunId: () => runId,
+    signal: new AbortController().signal,
+    fetchImpl: async () => {
+      abortedCalls += 1;
+      runId = 6;
+      return new Response("bad gateway", { status: 502 });
+    },
+  });
+  assert.equal(abortedCalls, 1);
+  assert.equal(noRetry.kind, "aborted");
+
+  // 4. HTTP 429 pauses with pause_reason: rate_limited (preserving Retry-After).
+  const rateOutcome = await fetchStepWithRetry({
+    url: "http://127.0.0.1:8000/tasks/t/step",
+    body: { mode: "guide" },
+    requestId: "uuid-429",
+    expectedRunId: 1,
+    getRunId: () => 1,
+    signal: new AbortController().signal,
+    fetchImpl: async () =>
+      new Response("rate limited", { status: 429, headers: { "Retry-After": "12" } }),
+  });
+  assert.deepEqual(rateOutcome, { kind: "rate_limited", retryAfterSeconds: 12 });
+  const running = reduceTask(INITIAL_TASK_SESSION, {
+    type: "START",
+    goal: "G",
+    mode: "guide",
+    tab_id: 1,
+  }).nextState;
+  const paused429 = reduceTask(running, {
+    type: "RATE_LIMITED",
+    run_id: running.run_id,
+    retry_after_seconds: 12,
+  });
+  assert.equal(paused429.nextState.status, "paused");
+  assert.equal(paused429.nextState.pause_reason, "rate_limited");
+  assert.equal(paused429.nextState.last_error, null);
 });

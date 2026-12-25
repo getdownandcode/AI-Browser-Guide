@@ -136,6 +136,34 @@ export function App() {
     return () => chrome.runtime.onMessage.removeListener(onMessage);
   }, []);
 
+  const isActive =
+    taskState.status === "running" ||
+    taskState.status === "waiting_user" ||
+    taskState.status === "paused";
+
+  async function sendControl(
+    message: Extract<PanelToWorkerMessage, { type: "PAUSE" | "RESUME" | "STOP" }>,
+  ) {
+    const response = await sendPanelMessage(message, "STATE_UPDATED");
+    if (response) {
+      panelRunSequence = Math.max(panelRunSequence, response.run_id);
+      setTaskState(toTaskSnapshot(response));
+    }
+  }
+
+  function changeMode(nextMode: Mode) {
+    setMode(nextMode);
+    if (isActive) {
+      void chrome.runtime
+        .sendMessage({
+          type: "SET_MODE",
+          run_id: nextRunId(),
+          mode: nextMode,
+        } satisfies PanelToWorkerMessage)
+        .catch(() => {});
+    }
+  }
+
   async function startTask() {
     const trimmed = goal.trim();
     if (!trimmed) return;
@@ -231,20 +259,50 @@ export function App() {
                   type="button"
                   className={mode === option.value ? "segment active" : "segment"}
                   aria-pressed={mode === option.value}
-                  onClick={() => setMode(option.value)}
+                  onClick={() => changeMode(option.value)}
                 >
                   {option.label}
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              className="start-button"
-              onClick={() => void startTask()}
-              disabled={starting || !goal.trim()}
-            >
-              {starting ? "Starting…" : "Start"}
-            </button>
+            <div className="task-buttons">
+              {taskState.status === "paused" && (
+                <button
+                  type="button"
+                  className="control-button"
+                  onClick={() => void sendControl({ type: "RESUME", run_id: nextRunId() })}
+                >
+                  Resume
+                </button>
+              )}
+              {(taskState.status === "running" || taskState.status === "waiting_user") && (
+                <button
+                  type="button"
+                  className="control-button"
+                  onClick={() => void sendControl({ type: "PAUSE", run_id: nextRunId() })}
+                >
+                  Pause
+                </button>
+              )}
+              {isActive ? (
+                <button
+                  type="button"
+                  className="control-button"
+                  onClick={() => void sendControl({ type: "STOP", run_id: nextRunId() })}
+                >
+                  Stop
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="start-button"
+                  onClick={() => void startTask()}
+                  disabled={starting || !goal.trim()}
+                >
+                  {starting ? "Starting…" : "Start"}
+                </button>
+              )}
+            </div>
           </div>
           <p className="mode-description" aria-live="polite">
             {MODE_DESCRIPTIONS[mode]}

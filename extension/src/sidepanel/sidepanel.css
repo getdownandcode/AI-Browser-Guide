@@ -308,6 +308,32 @@ body {
   width: 100%;
 }
 
+.task-buttons {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.control-button {
+  padding: 8px 14px;
+  border: 1px solid var(--ground-line);
+  border-radius: 999px;
+  background: var(--track-bg);
+  color: var(--ground-ink);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.25;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.control-button:focus-visible {
+  outline: 2px solid var(--focus-ground);
+  outline-offset: 3px;
+}
+
 .start-button {
   padding: 9px 20px;
   border: 0;
