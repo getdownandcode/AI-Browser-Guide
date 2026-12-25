@@ -195,12 +195,12 @@ if (!window.__aiBrowserGuideContentLoaded) {
       };
       activeRunId = run_id;
       const protectedTarget = listed?.sensitive != null || listed?.input_type === "file" ||
-        (target !== null && (stickySensitive.has(target) || isUnwatchableGuideTarget(target)));
+        (target !== null && isUnwatchableGuideTarget(target, stickySensitive));
       if (!protectedTarget && observationUrl !== location.href) {
         report("url_changed");
         return false;
       }
-      if (!protectedTarget) activeSignal = watchGuideSignal(target, observationUrl, report);
+      if (!protectedTarget) activeSignal = watchGuideSignal(target, observationUrl, stickySensitive, report);
       if (!target || observationUrl !== location.href) return false;
 
       void showCursor({

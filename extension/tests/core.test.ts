@@ -27,6 +27,7 @@ import {
   normalizeWhitespace,
   observe,
   rankCandidates,
+  readSensitiveKind,
   stripUrlQueryAndFragment,
   truncateText,
   withFieldsetLegend,
@@ -1302,6 +1303,52 @@ test("observe classifies autocomplete, captcha widgets, input-only OTP, and keep
   assert.deepEqual(codes, ["card", "otp"]);
 });
 
+test("readSensitiveKind rechecks live descriptors without reading field values and stays sticky", () => {
+  const doc = createFakeDocument();
+  const container = append(doc, makeElement(doc, "div"));
+  const sticky = new WeakMap();
+  const candidates = [
+    ["aria-label", "Verification code", "otp"],
+    ["placeholder", "Password", "password"],
+    ["name", "cardNumber", "card"],
+    ["id", "otpInput", "otp"],
+    ["autocomplete", "one-time-code", "otp"],
+  ];
+  for (const [attribute, modified, kind] of candidates) {
+    const field = append(container, makeElement(doc, "input", { type: "text" }));
+    Object.defineProperty(field, "value", {
+      get() { throw new Error("live sensitive kind must not read field value"); },
+    });
+    assert.equal(readSensitiveKind(field, sticky), null);
+    field.attributes[attribute] = modified;
+    assert.equal(readSensitiveKind(field, sticky), kind);
+    delete field.attributes[attribute];
+    assert.equal(readSensitiveKind(field, sticky), kind, "sensitivity survives relabeling");
+  }
+
+  const reference = append(container, makeElement(doc, "input", {
+    type: "text", attrs: { id: "field" },
+  }));
+  assert.equal(readSensitiveKind(reference, sticky), null);
+  append(container, makeElement(doc, "label", {
+    attrs: { for: "field" }, text: "Card number",
+  }));
+  assert.equal(readSensitiveKind(reference, sticky), "card");
+
+  const labelled = append(container, makeElement(doc, "input", { type: "text" }));
+  append(container, makeElement(doc, "span", {
+    attrs: { id: "otp-caption" }, text: "Verification code",
+  }));
+  assert.equal(readSensitiveKind(labelled, sticky), null);
+  labelled.attributes["aria-labelledby"] = "otp-caption";
+  assert.equal(readSensitiveKind(labelled, sticky), "otp");
+
+  const captchaField = append(container, makeElement(doc, "input", { type: "text" }));
+  assert.equal(readSensitiveKind(captchaField, sticky), null);
+  container.attributes.class = "g-recaptcha";
+  assert.equal(readSensitiveKind(captchaField, sticky), "captcha");
+});
+
 test("observe keeps sticky sensitive nodes marked after toggling type=text without reading value", () => {
   const doc = createFakeDocument();
   const body = append(doc, makeElement(doc, "body"));
@@ -1755,7 +1802,7 @@ test("Confirm cannot proceed before validation, and a stale result discards and 
   });
   assert.equal(waiting.last_error, null, "fresh safety step clears the previous stale error");
   for (const event of [
-    { type: "CONTINUE", run_id: 7 }, { type: "USER_ACTED", run_id: 7 },
+    { type: "CONTINUE", run_id: 7 }, { type: "USER_ACTED", run_id: 7, snapshot_id: "s7" },
     { type: "USER_REPLY", run_id: 7, text: "yes" },
   ] as const) assert.deepEqual(reduceTask(waiting, event).effects, []);
   const approving = reduceTask(waiting, { type: "CONFIRM", run_id: 7, decision: "approve" });

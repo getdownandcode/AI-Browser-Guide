@@ -251,14 +251,7 @@ export function observe(
   const getLabelsByFor = (root: Document | ShadowRoot): Map<string, Element[]> => {
     const cached = labelForCache.get(root);
     if (cached) return cached;
-    const map = new Map<string, Element[]>();
-    for (const label of Array.from(root.querySelectorAll("label[for]"))) {
-      const targetId = label.getAttribute("for");
-      if (!targetId) continue;
-      const list = map.get(targetId);
-      if (list) list.push(label);
-      else map.set(targetId, [label]);
-    }
+    const map = indexLabelsByFor(root);
     labelForCache.set(root, map);
     return map;
   };
@@ -274,15 +267,7 @@ export function observe(
   const sensitiveKindOf = (element: Element): SensitiveKind | null => {
     const cached = sensitivity.get(element);
     if (cached !== undefined) return cached;
-    const sticky = options.stickySensitive?.get(element);
-    if (sticky !== undefined) {
-      sensitivity.set(element, sticky);
-      return sticky;
-    }
-    const kind = classifySensitiveElement(element, getLabelsByFor);
-    if (kind !== null) {
-      options.stickySensitive?.set(element, kind);
-    }
+    const kind = readSensitiveKind(element, options.stickySensitive, getLabelsByFor);
     sensitivity.set(element, kind);
     return kind;
   };
@@ -714,6 +699,18 @@ function visibleText(
 }
 
 type LabelForLookup = (root: Document | ShadowRoot) => Map<string, Element[]>;
+
+function indexLabelsByFor(root: Document | ShadowRoot): Map<string, Element[]> {
+  const map = new Map<string, Element[]>();
+  for (const label of Array.from(root.querySelectorAll("label[for]"))) {
+    const targetId = label.getAttribute("for");
+    if (!targetId) continue;
+    const list = map.get(targetId);
+    if (list) list.push(label);
+    else map.set(targetId, [label]);
+  }
+  return map;
+}
 
 function buildPageElement(
   candidate: CandidateMeta,
@@ -1179,6 +1176,19 @@ function classifySensitiveElement(
     tag === "input",
     tag === "input" ? inputTypeOf(element) : null,
   );
+}
+
+/** Re-check current control metadata only, and retain any detected sensitivity for this node. */
+export function readSensitiveKind(
+  element: Element,
+  stickySensitive?: StickySensitiveStore,
+  getLabelsByFor: LabelForLookup = indexLabelsByFor,
+): SensitiveKind | null {
+  const sticky = stickySensitive?.get(element);
+  if (sticky !== undefined) return sticky;
+  const kind = classifySensitiveElement(element, getLabelsByFor);
+  if (kind !== null) stickySensitive?.set(element, kind);
+  return kind;
 }
 
 function selectedOptionsOf(element: Element): HTMLOptionElement[] {

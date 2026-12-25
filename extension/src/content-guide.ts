@@ -1,5 +1,5 @@
 import type { GuideEventType } from "./core/messages";
-import { OBSERVER_ATTRIBUTE } from "./core/page-observer";
+import { OBSERVER_ATTRIBUTE, readSensitiveKind, type StickySensitiveStore } from "./core/page-observer";
 
 const QUIET_MS = 500;
 const MAX_SETTLE_MS = 5000;
@@ -11,20 +11,25 @@ const CLICK_INPUT_TYPES = new Set(["button", "submit", "reset", "image"]);
 
 type GuideSignal = Exclude<GuideEventType, "occluded">;
 
-export function isUnwatchableGuideTarget(target: Element): boolean {
-  if (!(target instanceof HTMLInputElement)) return false;
-  const autocomplete = target.autocomplete.toLowerCase();
-  return ["file", "password", "hidden"].includes(target.type) ||
-    /(?:^|\s)(?:one-time-code|current-password|new-password|cc-\S+)(?:\s|$)/.test(autocomplete);
+export function isUnwatchableGuideTarget(target: Element, stickySensitive: StickySensitiveStore): boolean {
+  return readSensitiveKind(target, stickySensitive) !== null ||
+    (target instanceof HTMLInputElement && ["file", "hidden"].includes(target.type));
 }
 
 /** Watch one trusted interaction, without reading any field values or acting on the page. */
 export function watchGuideSignal(
   target: Element | null,
   expectedUrl: string,
+  stickySensitive: StickySensitiveStore,
   report: (signal: GuideSignal) => void,
 ): AbortController {
   const controller = new AbortController();
+  const protectedTarget = (): boolean => {
+    if (!target || !isUnwatchableGuideTarget(target, stickySensitive)) return false;
+    controller.abort();
+    return true;
+  };
+  if (protectedTarget()) return controller;
   const options = { capture: true, signal: controller.signal };
   const finish = (signal: GuideSignal): void => {
     if (controller.signal.aborted) return;
@@ -32,7 +37,7 @@ export function watchGuideSignal(
     report(signal);
   };
   const checkUrl = (): void => {
-    if (location.href !== expectedUrl) finish("url_changed");
+    if (location.href !== expectedUrl && !protectedTarget()) finish("url_changed");
   };
 
   // Chrome's Navigation API detects same-document History API changes, even
@@ -43,7 +48,7 @@ export function watchGuideSignal(
 
   const handle = (event: Event): void => {
     if (!event.isTrusted || !target.isConnected ||
-        !event.composedPath().includes(target) || isUnwatchableGuideTarget(target)) return;
+        !event.composedPath().includes(target) || protectedTarget()) return;
     if (event instanceof KeyboardEvent &&
         (event.key !== "Enter" || event.isComposing || event.repeat)) return;
     finish("acted");
