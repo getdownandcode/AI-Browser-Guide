@@ -106,6 +106,8 @@ export interface ConfirmBinding {
   fingerprint: string;
 }
 
+export type SafetyAction = Pick<Action, "action" | "element_id" | "press_enter">;
+
 export interface RunEnvelope {
   run_id: RunId;
 }
@@ -157,6 +159,7 @@ export type WorkerToContentMessage =
   | (RunEnvelope & { type: "GUIDE"; snapshot_id: string; action: Action; amber_warning: boolean })
   | (RunEnvelope & { type: "ACT"; snapshot_id: string; action: Action; resolved_value: string | null })
   | (RunEnvelope & { type: "CLEAR_CURSOR" })
+  | (RunEnvelope & { type: "CHECK_ACTION_SAFETY"; snapshot_id: string; action: SafetyAction })
   | (RunEnvelope & { type: "CHECK_CONFIRM_TARGET"; binding: ConfirmBinding })
   // TEMPORARY (Ticket 04): debug observe that also highlights listed elements.
   | (RunEnvelope & { type: "TEST_OBSERVE"; snapshot_id: string });
@@ -166,6 +169,14 @@ export type ContentToWorkerMessage =
   | (RunEnvelope & { type: "PONG" })
   | (RunEnvelope & { type: "PAGE_STATE"; page_state: PageState; redaction_notes: string[] })
   | (RunEnvelope & { type: "GUIDE_EVENT"; event: GuideEventType; snapshot_id: string })
+  | (RunEnvelope & {
+      type: "ACTION_SAFETY_RESULT";
+      snapshot_id: string;
+      status: "clear" | "confirm" | "stale";
+      binding: ConfirmBinding | null;
+      target_label: string | null;
+    })
+  | (RunEnvelope & { type: "CONFIRM_TARGET_RESULT"; valid: boolean })
   | (RunEnvelope & {
       type: "ACTION_RESULT";
       success: boolean;
@@ -435,10 +446,38 @@ export function validateMessage(value: unknown): MessageValidation {
         resolved_value: value.resolved_value,
       });
     case "CHECK_CONFIRM_TARGET":
-      if (!isConfirmBinding(value.binding)) {
-        return invalid("CHECK_CONFIRM_TARGET requires a confirm binding");
+      if (!isConfirmBinding(value.binding) || value.binding.run_id !== run_id) {
+        return invalid("CHECK_CONFIRM_TARGET requires a confirm binding for this run");
       }
       return valid({ type: "CHECK_CONFIRM_TARGET", run_id, binding: value.binding });
+    case "CHECK_ACTION_SAFETY": {
+      const action = value.action;
+      if (typeof value.snapshot_id !== "string" || !isRecord(action) ||
+          !(action.action === "click" || (action.action === "type" && action.press_enter === true)) ||
+          !isNonNegativeInteger(action.element_id) || action.element_id === 0 ||
+          (action.press_enter !== undefined && typeof action.press_enter !== "boolean")) {
+        return invalid("CHECK_ACTION_SAFETY requires a snapshot and target action");
+      }
+      return valid({
+        type: "CHECK_ACTION_SAFETY", run_id, snapshot_id: value.snapshot_id,
+        action: { action: action.action, element_id: action.element_id, press_enter: action.press_enter },
+      });
+    }
+    case "ACTION_SAFETY_RESULT": {
+      const { snapshot_id, status, binding } = value;
+      if (typeof snapshot_id !== "string" || !isOneOf(status, ["clear", "confirm", "stale"] as const) ||
+          !isNullableString(value.target_label) ||
+          (binding !== null && (status !== "confirm" || !isConfirmBinding(binding) ||
+            binding.run_id !== run_id || binding.snapshot_id !== snapshot_id))) {
+        return invalid("ACTION_SAFETY_RESULT requires a matching snapshot and valid result");
+      }
+      return valid({ type: "ACTION_SAFETY_RESULT", run_id, snapshot_id, status, binding, target_label: value.target_label });
+    }
+    case "CONFIRM_TARGET_RESULT":
+      if (typeof value.valid !== "boolean") {
+        return invalid("CONFIRM_TARGET_RESULT requires valid boolean");
+      }
+      return valid({ type: "CONFIRM_TARGET_RESULT", run_id, valid: value.valid });
     case "PAGE_STATE":
       if (!isPageState(value.page_state)) {
         return invalid("PAGE_STATE requires page_state with snapshot_id, url, title");
@@ -643,8 +682,8 @@ function isConfirmBinding(value: unknown): value is ConfirmBinding {
     isRecord(value) &&
     isValidRunId(value.run_id) &&
     typeof value.snapshot_id === "string" &&
-    typeof value.element_id === "number" &&
-    Number.isInteger(value.element_id) &&
+    isNonNegativeInteger(value.element_id) &&
+    value.element_id > 0 &&
     typeof value.url === "string" &&
     typeof value.fingerprint === "string"
   );

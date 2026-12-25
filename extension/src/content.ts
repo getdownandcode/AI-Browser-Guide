@@ -1,7 +1,10 @@
-import type { ContentToWorkerMessage, SensitiveKind } from "./core/messages";
+import type { ConfirmBinding, ContentToWorkerMessage, SafetyAction, SensitiveKind } from "./core/messages";
 import { isTrustedExtensionSender, validateMessage } from "./core/messages";
+import { isConfirmTargetAvailable, isConfirmTargetCurrent } from "./core/confirm";
 import { observe, type ObserveResult } from "./core/page-observer";
+import { describeConfirmTarget } from "./content-confirm";
 import { clearCursor, showCursor } from "./content-cursor";
+import { isUnwatchableGuideTarget, waitForDomQuiet, watchGuideSignal } from "./content-guide";
 import { highlightObservedElements } from "./content-highlights";
 
 declare global {
@@ -15,13 +18,30 @@ declare global {
 if (!window.__aiBrowserGuideContentLoaded) {
   window.__aiBrowserGuideContentLoaded = true;
 
-  // Latest snapshot is replaced wholesale on every OBSERVE/TEST_OBSERVE.
+  // Debug Observe never replaces the snapshot used by a task.
   let activeSnapshot: ObserveResult | null = null;
-  // Separate reference so TEST_OBSERVE cannot corrupt OBSERVE's sticky_sensitive_ids lookup.
-  let lastObserveSnapshot: ObserveResult | null = null;
+  let observationRunId = -1;
+  let observationUrl = "";
+  let confirmation: {
+    action: SafetyAction;
+    binding: ConfirmBinding;
+    target: ReturnType<typeof describeConfirmTarget>;
+  } | null = null;
   // Monotonic watermark: older delayed GUIDE messages can never overwrite or clear a newer run.
   let latestRunId = -1;
   let activeRunId: number | null = null;
+  let activeObservation: AbortController | null = null;
+  let activeSignal: AbortController | null = null;
+  const stopGuide = (): void => {
+    activeSignal?.abort();
+    activeSignal = null;
+    activeRunId = null;
+    clearCursor();
+  };
+  window.addEventListener("pagehide", () => {
+    stopGuide();
+    activeObservation?.abort();
+  });
   // WeakMap keeps marked nodes sticky across show-password toggles without leaking detached nodes.
   const stickySensitive = new WeakMap<Element, SensitiveKind>();
 
@@ -53,30 +73,44 @@ if (!window.__aiBrowserGuideContentLoaded) {
     }
 
     if (result.message.type === "OBSERVE") {
-      if (lastObserveSnapshot && result.message.sticky_sensitive_ids.length > 0) {
+      const { run_id, snapshot_id } = result.message;
+      if (run_id < latestRunId) return false;
+      latestRunId = run_id;
+      confirmation = null;
+      stopGuide();
+      activeObservation?.abort();
+      const controller = new AbortController();
+      activeObservation = controller;
+      if (activeSnapshot && result.message.sticky_sensitive_ids.length > 0) {
         const sensitiveById = new Map<number, SensitiveKind | null>(
-          lastObserveSnapshot.pageState.elements.map((item) => [item.id, item.sensitive]),
+          activeSnapshot.pageState.elements.map((item) => [item.id, item.sensitive]),
         );
         for (const id of result.message.sticky_sensitive_ids) {
-          const node = lastObserveSnapshot.elementMap.get(id)?.deref();
+          const node = activeSnapshot.elementMap.get(id)?.deref();
           if (node && !stickySensitive.has(node)) {
             stickySensitive.set(node, sensitiveById.get(id) ?? "password");
           }
         }
       }
-      const observed = observe(document, {
-        snapshotId: result.message.snapshot_id,
-        stickySensitive,
+      void waitForDomQuiet(controller.signal).then((settled) => {
+        if (!settled || controller.signal.aborted || run_id !== latestRunId) {
+          sendResponse(undefined);
+          return;
+        }
+        activeSnapshot = observe(document, { snapshotId: snapshot_id, stickySensitive });
+        observationRunId = run_id;
+        observationUrl = location.href;
+        const pageStateMessage: ContentToWorkerMessage = {
+          type: "PAGE_STATE",
+          run_id,
+          page_state: activeSnapshot.pageState,
+          redaction_notes: activeSnapshot.redactions,
+        };
+        sendResponse(pageStateMessage);
+      }).catch(() => sendResponse(undefined)).finally(() => {
+        if (activeObservation === controller) activeObservation = null;
       });
-      activeSnapshot = observed;
-      lastObserveSnapshot = observed;
-      const pageStateMessage: ContentToWorkerMessage = {
-        type: "PAGE_STATE",
-        run_id: result.message.run_id,
-        page_state: activeSnapshot.pageState,
-        redaction_notes: activeSnapshot.redactions,
-      };
-      sendResponse(pageStateMessage);
+      return true;
     }
 
     if (result.message.type === "TEST_OBSERVE") {
@@ -84,11 +118,10 @@ if (!window.__aiBrowserGuideContentLoaded) {
         snapshotId: result.message.snapshot_id,
         stickySensitive,
       });
-      activeSnapshot = observed;
       highlightObservedElements(
-        activeSnapshot.pageState.elements,
-        activeSnapshot.elementMap,
-        activeSnapshot.triggerMap,
+        observed.pageState.elements,
+        observed.elementMap,
+        observed.triggerMap,
       );
       // Debug replies stay count-only; the full PageState contract is for OBSERVE.
       const countMessage: ContentToWorkerMessage = {
@@ -100,28 +133,76 @@ if (!window.__aiBrowserGuideContentLoaded) {
       sendResponse(countMessage);
     }
 
+    if (result.message.type === "CHECK_ACTION_SAFETY") {
+      const { run_id, snapshot_id, action } = result.message;
+      const reply: Extract<ContentToWorkerMessage, { type: "ACTION_SAFETY_RESULT" }> = {
+        type: "ACTION_SAFETY_RESULT", run_id, snapshot_id, status: "stale", binding: null, target_label: null,
+      };
+      const id = action.element_id;
+      if (
+        run_id === latestRunId && run_id === observationRunId && observationUrl === location.href &&
+        activeSnapshot?.pageState.snapshot_id === snapshot_id && id != null
+      ) {
+        const node = activeSnapshot.elementMap.get(id)?.deref();
+        if (node?.isConnected && node.ownerDocument === document) {
+          const target = describeConfirmTarget(node, action);
+          confirmation = null;
+          reply.status = target.needsConfirm ? "confirm" : "clear";
+          if (target.needsConfirm) reply.target_label = target.targetLabel;
+          if (target.needsConfirm && isConfirmTargetAvailable(target)) {
+            const binding = { run_id, snapshot_id, element_id: id, url: observationUrl, fingerprint: target.fingerprint };
+            confirmation = { action, binding, target };
+            reply.binding = binding;
+          }
+        }
+      }
+      sendResponse(reply);
+    }
+
+    if (result.message.type === "CHECK_CONFIRM_TARGET") {
+      const { run_id, binding } = result.message;
+      const node = activeSnapshot?.elementMap.get(binding.element_id)?.deref();
+      const reply: ContentToWorkerMessage = {
+        type: "CONFIRM_TARGET_RESULT",
+        run_id,
+        valid: Boolean(
+          confirmation && run_id === latestRunId && run_id === observationRunId &&
+          activeSnapshot?.pageState.snapshot_id === binding.snapshot_id &&
+          node?.isConnected && node.ownerDocument === document &&
+          isConfirmTargetCurrent(binding, confirmation.binding, confirmation.target,
+            describeConfirmTarget(node, confirmation.action), location.href),
+        ),
+      };
+      sendResponse(reply);
+    }
+
     if (result.message.type === "GUIDE") {
       const { run_id, snapshot_id, action, amber_warning } = result.message;
-      // Reject stale run_id and stale snapshot_id before mutating the cursor.
       if (
-        run_id < latestRunId ||
-        !activeSnapshot ||
+        run_id !== latestRunId || run_id !== observationRunId || activeRunId === run_id ||
+        !activeSnapshot || action.snapshot_id !== snapshot_id ||
         activeSnapshot.pageState.snapshot_id !== snapshot_id
       ) {
         return false;
       }
-      if (action.element_id === undefined || action.element_id === null) {
-        latestRunId = run_id;
-        activeRunId = run_id;
-        clearCursor();
-        return false;
-      }
-      const target = resolveTarget(action.element_id);
-      if (!target) {
-        return false;
-      }
-      latestRunId = run_id;
+
+      const id = action.element_id;
+      const target = id == null ? null : resolveTarget(id);
+      const listed = activeSnapshot.pageState.elements.find((element) => element.id === id);
+      const report = (event: "acted" | "url_changed"): void => {
+        const message: ContentToWorkerMessage = { type: "GUIDE_EVENT", run_id, snapshot_id, event };
+        void chrome.runtime.sendMessage(message).catch(() => {});
+      };
       activeRunId = run_id;
+      const protectedTarget = listed?.sensitive != null || listed?.input_type === "file" ||
+        (target !== null && isUnwatchableGuideTarget(target, stickySensitive));
+      if (!protectedTarget && observationUrl !== location.href) {
+        report("url_changed");
+        return false;
+      }
+      if (!protectedTarget) activeSignal = watchGuideSignal(target, action.action, observationUrl, stickySensitive, report);
+      if (!target || observationUrl !== location.href) return false;
+
       void showCursor({
         target,
         tone: amber_warning ? "amber" : "guide",
@@ -150,8 +231,10 @@ if (!window.__aiBrowserGuideContentLoaded) {
     if (result.message.type === "CLEAR_CURSOR") {
       if (result.message.run_id >= latestRunId) {
         latestRunId = result.message.run_id;
-        activeRunId = null;
-        clearCursor();
+        observationRunId = -1;
+        confirmation = null;
+        activeObservation?.abort();
+        stopGuide();
       }
       return false;
     }

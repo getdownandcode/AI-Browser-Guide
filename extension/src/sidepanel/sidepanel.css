@@ -378,6 +378,10 @@ body {
   overflow-wrap: break-word;
 }
 
+.step-log__warning {
+  color: var(--ground-warn);
+}
+
 .step-log__error {
   margin: 0;
   color: var(--ground-warn);

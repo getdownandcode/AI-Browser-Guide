@@ -1,6 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { isRestrictedUrl } from "../src/core/restricted-urls.ts";
+import { canReadTabDocument, resolveFocusedTabId } from "../src/core/tab-lifecycle.ts";
+import {
+  confirmFingerprint,
+  confirmFocusIsCurrent,
+  implicitSubmission,
+  isConfirmTargetCurrent,
+  isSubmitControl,
+  noteConfirmFocus,
+  requiresConfirm,
+  verifyFocusedConfirm,
+} from "../src/core/confirm.ts";
 import {
   MAX_ALERTS,
   MAX_HEADINGS,
@@ -19,6 +30,7 @@ import {
   normalizeWhitespace,
   observe,
   rankCandidates,
+  readSensitiveKind,
   stripUrlQueryAndFragment,
   truncateText,
   withFieldsetLegend,
@@ -1294,6 +1306,52 @@ test("observe classifies autocomplete, captcha widgets, input-only OTP, and keep
   assert.deepEqual(codes, ["card", "otp"]);
 });
 
+test("readSensitiveKind rechecks live descriptors without reading field values and stays sticky", () => {
+  const doc = createFakeDocument();
+  const container = append(doc, makeElement(doc, "div"));
+  const sticky = new WeakMap();
+  const candidates = [
+    ["aria-label", "Verification code", "otp"],
+    ["placeholder", "Password", "password"],
+    ["name", "cardNumber", "card"],
+    ["id", "otpInput", "otp"],
+    ["autocomplete", "one-time-code", "otp"],
+  ];
+  for (const [attribute, modified, kind] of candidates) {
+    const field = append(container, makeElement(doc, "input", { type: "text" }));
+    Object.defineProperty(field, "value", {
+      get() { throw new Error("live sensitive kind must not read field value"); },
+    });
+    assert.equal(readSensitiveKind(field, sticky), null);
+    field.attributes[attribute] = modified;
+    assert.equal(readSensitiveKind(field, sticky), kind);
+    delete field.attributes[attribute];
+    assert.equal(readSensitiveKind(field, sticky), kind, "sensitivity survives relabeling");
+  }
+
+  const reference = append(container, makeElement(doc, "input", {
+    type: "text", attrs: { id: "field" },
+  }));
+  assert.equal(readSensitiveKind(reference, sticky), null);
+  append(container, makeElement(doc, "label", {
+    attrs: { for: "field" }, text: "Card number",
+  }));
+  assert.equal(readSensitiveKind(reference, sticky), "card");
+
+  const labelled = append(container, makeElement(doc, "input", { type: "text" }));
+  append(container, makeElement(doc, "span", {
+    attrs: { id: "otp-caption" }, text: "Verification code",
+  }));
+  assert.equal(readSensitiveKind(labelled, sticky), null);
+  labelled.attributes["aria-labelledby"] = "otp-caption";
+  assert.equal(readSensitiveKind(labelled, sticky), "otp");
+
+  const captchaField = append(container, makeElement(doc, "input", { type: "text" }));
+  assert.equal(readSensitiveKind(captchaField, sticky), null);
+  container.attributes.class = "g-recaptcha";
+  assert.equal(readSensitiveKind(captchaField, sticky), "captcha");
+});
+
 test("observe keeps sticky sensitive nodes marked after toggling type=text without reading value", () => {
   const doc = createFakeDocument();
   const body = append(doc, makeElement(doc, "body"));
@@ -1571,7 +1629,7 @@ test("reduceTask enforces docs/behavior.md transitions, Pause/Resume, Stop final
     step: 2,
     action: { snapshot_id: "s2", action: "click", element_id: 2 },
     message: "Confirm submit?",
-    pending_confirm: null,
+    pending_confirm: { run_id: 3, snapshot_id: "s2", element_id: 2, url: "https://example.com", fingerprint: "submit" },
     log_entry: "Safety stop 1",
   });
   const rej1 = reduceTask(safety1.nextState, {
@@ -1587,7 +1645,10 @@ test("reduceTask enforces docs/behavior.md transitions, Pause/Resume, Stop final
     step: 3,
     action: { snapshot_id: "s3", action: "click", element_id: 2 },
     message: "Confirm again?",
-    pending_confirm: null,
+    pending_confirm: {
+      run_id: rej1.nextState.run_id, snapshot_id: "s3", element_id: 2,
+      url: "https://example.com", fingerprint: "submit",
+    },
     log_entry: "Safety stop 2",
   });
   const rej2 = reduceTask(safety2.nextState, {
@@ -1631,6 +1692,252 @@ test("reduceTask enforces docs/behavior.md transitions, Pause/Resume, Stop final
     reduceTask(waiting, { type: "CONFIRM", run_id: waiting.run_id - 1, decision: "approve" }).effects,
     [],
   );
+});
+
+test("Confirm rules use exact commit words and whole safe labels", () => {
+  const guarded = [
+    "Pay now", "Buy", "Purchase", "Place order", "Checkout", "Submit application",
+    "Apply now", "Confirm", "Delete", "Remove", "Send", "Post", "Publish",
+    "Register", "Sign up", "Unsubscribe", "Cancel order", "Cancel booking",
+    "Cancel subscription", "Book now", "Book tickets", "Book ticket",
+    "Send OTP", "Get OTP", "Resend OTP", "Request OTP", " \n Resend \t  OTP ",
+    "Next: submit", "Apply filters and submit", "Search flights and book tickets",
+  ];
+  const safe = ["Search", "Search flights", "Search buses", "Search trains",
+    " FIND ", "Next", "Back", "Apply filter", " \n Apply \t filters "];
+  for (const label of guarded) assert.equal(requiresConfirm(label, false, false), true, label);
+  for (const label of safe) assert.equal(requiresConfirm(label, true, true), false, label);
+  for (const label of ["buyers", "repurchase", "publisher", "cancel trip", "book a room",
+    "enter OTP", "Get OTPs", "Resend notification", "Open menu"]) {
+    assert.equal(requiresConfirm(label, false, true), false, label);
+  }
+  assert.equal(requiresConfirm("Proceed", true, false), true, "POST alone is enough");
+  assert.equal(requiresConfirm("   ", false, true), true, "unlabeled button");
+  assert.equal(requiresConfirm("", false, false), false, "an empty label alone is not enough");
+});
+
+test("Enter uses the first form-owned submitter, and supports implicit submit without one", () => {
+  assert.equal(isSubmitControl("button", ""), true);
+  assert.equal(isSubmitControl("button", "invalid"), true);
+  assert.equal(isSubmitControl("button", "submit", true), true);
+  assert.equal(isSubmitControl("button", "", true), false, "command is not a submitter");
+  assert.equal(isSubmitControl("button", "", false, true), false, "custom select face");
+  assert.equal(isSubmitControl("button", "button"), false);
+  assert.equal(isSubmitControl("button", "reset"), false);
+  assert.equal(isSubmitControl("input", "image"), true);
+  const field = { node: "text", blocksImplicitSubmit: true, submit: false, disabled: false };
+  const first = { node: "external-image", blocksImplicitSubmit: false, submit: true, disabled: false };
+  const second = { ...first, node: "inner-submit" };
+  assert.deepEqual(implicitSubmission([first, field, second], field.node), { kind: "button", node: first.node });
+  assert.deepEqual(implicitSubmission([{ ...first, disabled: true }, field, second], field.node), { kind: "none" });
+  assert.deepEqual(implicitSubmission([field], field.node), { kind: "form" });
+  assert.deepEqual(implicitSubmission([field, { ...field, node: "number" }], field.node), { kind: "none" });
+  assert.deepEqual(implicitSubmission([], field.node), { kind: "none" });
+});
+
+test("Confirm identity rejects a visually identical replacement and every stale binding field", () => {
+  const fields = { tag: "button", type: "submit", label: "Send OTP", formaction: "/send", method: "post" };
+  const captured = {
+    run_id: 7, snapshot_id: "snapshot", element_id: 12, url: "https://example.com/?tab=otp#send",
+    fingerprint: confirmFingerprint(fields),
+  };
+  const target = {
+    node: {}, form: {}, activationNode: {},
+    connected: true, visible: true, enabled: true, fingerprint: captured.fingerprint,
+  };
+  const current = (requested = captured, live = target, url = captured.url) =>
+    isConfirmTargetCurrent(requested, captured, target, live, url);
+  assert.equal(current(), true);
+  for (const changed of [{ run_id: 8 }, { snapshot_id: "new" }, { element_id: 11 },
+    { url: "https://example.com/" }, { fingerprint: "changed" }]) {
+    assert.equal(current({ ...captured, ...changed }), false);
+  }
+  for (const changed of [{ node: {} }, { activationNode: {} }, { form: {} },
+    { connected: false }, { visible: false }, { enabled: false }]) {
+    assert.equal(current(captured, { ...target, ...changed }), false);
+  }
+  for (const changed of [{ tag: "input" }, { type: "button" }, { label: "Buy" },
+    { formaction: "/changed" }, { method: "get" }]) {
+    assert.equal(current(captured, { ...target, fingerprint: confirmFingerprint({ ...fields, ...changed }) }), false);
+  }
+  assert.equal(current(captured, target, "https://example.com/?tab=otp#changed"), false);
+});
+
+test("confirmation replies are scoped and safety messages carry no model values", () => {
+  const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
+  assert.equal(validateMessage({ type: "CHECK_CONFIRM_TARGET", run_id: 8, binding }).ok, false);
+  const result = validateMessage({
+    type: "CHECK_ACTION_SAFETY", run_id: 7, snapshot_id: "s7",
+    action: { action: "type", element_id: 2, press_enter: true, value: "never forward this" },
+  });
+  assert.ok(result.ok && result.message.type === "CHECK_ACTION_SAFETY");
+  assert.deepEqual(result.message.action, { action: "type", element_id: 2, press_enter: true });
+  for (const action of [
+    { action: "type", element_id: 2 },
+    { action: "type", element_id: 2, press_enter: false },
+    { action: "select", element_id: 2, press_enter: true },
+    { action: "scroll", element_id: 2 },
+    { action: "click", element_id: 0 },
+    { action: "click", element_id: null },
+  ]) assert.equal(validateMessage({
+    type: "CHECK_ACTION_SAFETY", run_id: 7, snapshot_id: "s7", action,
+  }).ok, false);
+  assert.equal(validateMessage({
+    type: "CHECK_ACTION_SAFETY", run_id: 7, snapshot_id: "s7", action: { action: "click", element_id: 2 },
+  }).ok, true);
+  const reply = { type: "ACTION_SAFETY_RESULT", run_id: 7, snapshot_id: "s7", status: "confirm", binding, target_label: "Submit" };
+  assert.equal(validateMessage(reply).ok, true);
+  assert.equal(validateMessage({ ...reply, status: "clear" }).ok, false);
+  assert.equal(validateMessage({ ...reply, snapshot_id: "s8" }).ok, false);
+  assert.equal(validateMessage({ type: "CONFIRM_TARGET_RESULT", run_id: 7, valid: "true" }).ok, false);
+});
+
+test("Confirm cannot proceed before validation, and a stale result discards and requests a fresh page", () => {
+  const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
+  const running = {
+    ...INITIAL_TASK_SESSION, status: "running" as const, run_id: 7, tab_id: 90,
+    mode: "do" as const, last_error: "stale_snapshot", task_id: "t-confirm",
+  };
+  const action = { snapshot_id: "s7", action: "click" as const, element_id: 2 };
+  const { nextState: waiting } = reduceTask(running, {
+    type: "SAFETY_STOP", run_id: 7, step: 2, action,
+    pending_confirm: binding, message: "Confirm?", log_entry: "Confirm",
+  });
+  assert.equal(waiting.last_error, null, "fresh safety step clears the previous stale error");
+  for (const event of [
+    { type: "CONTINUE", run_id: 7 }, { type: "USER_ACTED", run_id: 7, snapshot_id: "s7" },
+    { type: "USER_REPLY", run_id: 7, text: "yes" },
+  ] as const) assert.deepEqual(reduceTask(waiting, event).effects, []);
+  const approving = reduceTask(waiting, { type: "CONFIRM", run_id: 7, decision: "approve" });
+  assert.equal(approving.nextState, waiting);
+  assert.deepEqual(approving.effects, [{ type: "VERIFY_CONFIRM", binding, tab_id: 90 }]);
+  const checked = { type: "CONFIRM_TARGET_CHECKED", binding, valid: true, tab_active: true } as const;
+  assert.deepEqual(reduceTask(waiting, { ...checked, binding: { ...binding, element_id: 3 } }).effects, []);
+  const paused = reduceTask(waiting, { type: "PAUSE" }).nextState;
+  assert.deepEqual(reduceTask(paused, checked).effects, [], "late check cannot outrun Pause");
+  const stale = reduceTask(waiting, { ...checked, valid: false });
+  assert.equal(stale.nextState.status, "running");
+  assert.equal(stale.nextState.pending_confirm, null);
+  assert.equal(stale.nextState.pending_action, null);
+  assert.equal(stale.nextState.run_id, 8);
+  assert.ok(stale.effects.some((effect) => effect.type === "REQUEST_STEP" && effect.run_id === 8));
+  const verified = reduceTask({ ...waiting, last_error: "stale_snapshot" }, checked);
+  assert.equal(verified.nextState.status, "waiting_user");
+  assert.equal(verified.nextState.reason, "guide_action");
+  assert.equal(verified.nextState.pending_confirm, null);
+  assert.equal(verified.nextState.last_error, null);
+  assert.match(verified.nextState.message, /Complete the step on the page/);
+  assert.deepEqual(reduceTask(verified.nextState, checked).effects, [], "a completed check cannot be replayed");
+});
+
+test("leaving the task tab discards a pending Confirm and re-reads only after focus returns", () => {
+  const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
+  const waiting = {
+    ...INITIAL_TASK_SESSION, status: "waiting_user" as const, reason: "safety" as const, run_id: 7,
+    tab_id: 90, mode: "do" as const, pending_confirm: binding, task_id: "t-confirm",
+    pending_action: { snapshot_id: "s7", action: "click" as const, element_id: 2 },
+  };
+  const checked = { type: "CONFIRM_TARGET_CHECKED", binding, valid: true, tab_active: true } as const;
+  for (const event of [
+    { type: "TAB_SWITCHED", active_tab_id: 91 },
+    { ...checked, tab_active: false },
+  ] as const) {
+    const unfocused = reduceTask(waiting, event);
+    assert.equal(unfocused.nextState.run_id, 8);
+    assert.equal(unfocused.nextState.status, "running");
+    assert.equal(unfocused.nextState.waiting_for_tab_focus, true);
+    assert.equal(unfocused.nextState.pending_confirm, null);
+    assert.equal(unfocused.nextState.pending_action, null);
+    assert.equal(unfocused.effects.some((effect) => effect.type === "REQUEST_STEP"), false);
+    assert.deepEqual(reduceTask(unfocused.nextState, checked).effects, [], "late approval is dropped");
+    assert.deepEqual(reduceTask(unfocused.nextState, { type: "TAB_SWITCHED", active_tab_id: 92 }).effects, []);
+    const focused = reduceTask(unfocused.nextState, { type: "TAB_SWITCHED", active_tab_id: 90 });
+    assert.equal(focused.nextState.run_id, 9);
+    assert.equal(focused.nextState.waiting_for_tab_focus, false);
+    assert.ok(focused.effects.some((effect) => effect.type === "REQUEST_STEP" && effect.run_id === 9));
+  }
+});
+
+test("worker confirmation checks tab focus and URL after awaiting the live target reply", async () => {
+  const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
+  let tab: { active: boolean; url: string } | null = { active: true, url: binding.url };
+  let current = true;
+  let reads = 0;
+  let checks = 0;
+  const readTab = async () => { reads += 1; return tab; };
+  const verify = (change: () => void = () => {}) => verifyFocusedConfirm(binding, () => current, readTab, async () => {
+    checks += 1;
+    await Promise.resolve();
+    change();
+    return true;
+  });
+  assert.equal(await verify(), "valid");
+  assert.equal(reads, 2);
+  assert.equal(checks, 1);
+  assert.equal(await verify(() => { tab = { ...tab!, active: false }; }), "inactive");
+  assert.equal(reads, 4, "the worker rechecks focus after a successful target check");
+  assert.equal(await verify(), "inactive");
+  assert.equal(checks, 2, "never ask an inactive tab to confirm");
+  tab = { active: true, url: binding.url };
+  assert.equal(await verify(() => { current = false; }), "cancelled");
+  assert.equal(reads, 6, "cancelled check drops the result before another await");
+  current = true;
+  assert.equal(await verify(() => { tab = { active: true, url: binding.url + "#new" }; }), "stale");
+  tab = { active: true, url: binding.url };
+  assert.equal(await verify(() => { tab = null; }), "tab_closed");
+});
+
+test("an observed focus loss remains invalid across quick away-and-back, during or after live verification", async () => {
+  const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
+  const original = { binding, tabId: 90, windowId: 12, lost: false };
+  let scope = original;
+  const observe = (event) => { scope = noteConfirmFocus(scope, event); };
+  const current = () => confirmFocusIsCurrent(scope, binding);
+  const read = async () => ({ active: true, url: binding.url }); // async focus samples both see A
+  observe({ type: "tab", tabId: 99, windowId: 42 });
+  assert.equal(scope, original, "an activation in an unrelated background window is not a loss");
+  assert.equal(current(), true);
+
+  let finishCheck;
+  let startedCheck;
+  const started = new Promise<void>((resolve) => { startedCheck = resolve; });
+  const checking = verifyFocusedConfirm(binding, current, read, () => {
+    startedCheck();
+    return new Promise<boolean>((resolve) => { finishCheck = resolve; });
+  });
+  await started;
+  observe({ type: "tab", tabId: 91, windowId: 12 });
+  observe({ type: "tab", tabId: 90, windowId: 12 });
+  assert.equal(current(), false, "returning to the task tab cannot revive confirmation");
+  finishCheck(true);
+  assert.equal(await checking, "cancelled", "drop even a successful late reply");
+
+  scope = original;
+  assert.equal(await verifyFocusedConfirm(binding, current, read, async () => true), "valid");
+  observe({ type: "window", windowId: 42 });
+  observe({ type: "window", windowId: 12 });
+  assert.equal(current(), false, "the result dispatch must also check the latch");
+
+  const waiting = {
+    ...INITIAL_TASK_SESSION, status: "waiting_user" as const, reason: "safety" as const, run_id: 7,
+    tab_id: 90, mode: "do" as const, pending_confirm: binding, task_id: "t-confirm",
+    pending_action: { snapshot_id: "s7", action: "click" as const, element_id: 2 },
+  };
+  const loss = { type: "CONFIRM_FOCUS_LOST", binding, tab_id: 90 } as const;
+  const discarded = reduceTask(waiting, loss);
+  assert.equal(discarded.nextState.pending_confirm, null);
+  assert.equal(discarded.nextState.waiting_for_tab_focus, true);
+  assert.equal(discarded.effects.some((effect) => effect.type === "REQUEST_STEP"), false);
+  assert.deepEqual(reduceTask(discarded.nextState, {
+    type: "CONFIRM_TARGET_CHECKED", binding, valid: true, tab_active: true,
+  }).effects, []);
+  const resumed = reduceTask(discarded.nextState, { type: "TAB_SWITCHED", active_tab_id: 90 });
+  assert.ok(resumed.effects.some((effect) => effect.type === "REQUEST_STEP"));
+
+  const freshBinding = { ...binding, run_id: resumed.nextState.run_id, snapshot_id: "s9" };
+  const fresh = { ...waiting, run_id: freshBinding.run_id, pending_confirm: freshBinding };
+  assert.deepEqual(reduceTask(fresh, loss).effects, [], "old scoped focus loss cannot disturb a new binding");
+  assert.equal(confirmFocusIsCurrent({ ...original, binding: freshBinding }, freshBinding), true);
 });
 
 test("Stop race aborts in-flight fetch, drops late response, and emits no cursor effect", async () => {
@@ -1827,6 +2134,127 @@ test("WORKER_RESTART pauses running tasks without replay and re-reads waiting_us
   );
 });
 
+test("worker restart invalidates old Guide targets and Continue obtains fresh guidance", () => {
+  const oldAction = { snapshot_id: "s-old", action: "click" as const, element_id: 2 };
+  const waiting = {
+    ...INITIAL_TASK_SESSION,
+    task_id: "t-guide", tab_id: 10, run_id: 6, step: 1,
+    status: "waiting_user" as const, reason: "guide_action" as const,
+    pending_action: oldAction, amber_warning: true, message: "This may submit or pay. Check first.",
+  };
+  const recovered = reduceTask(waiting, { type: "WORKER_RESTART" });
+  const state = recovered.nextState;
+  assert.equal(state.status, "waiting_user");
+  assert.equal(state.reason, "guide_action");
+  assert.equal(state.run_id, 7);
+  assert.equal(state.pending_action, null);
+  assert.equal(state.pending_confirm, null);
+  assert.equal(state.amber_warning, false);
+  assert.match(state.message, /Press Continue to re-read/);
+  assert.deepEqual(recovered.effects.map((effect) => effect.type),
+    ["CLEAR_CURSOR", "PERSIST", "EMIT_STATE", "REINJECT_AND_READ"]);
+
+  const oldSignal = { type: "USER_ACTED" as const, run_id: 6, snapshot_id: oldAction.snapshot_id };
+  assert.deepEqual(reduceTask(state, oldSignal).effects, []);
+  assert.deepEqual(reduceTask(state, { ...oldSignal, run_id: 7 }).effects, []);
+  assert.deepEqual(reduceTask(state, { type: "CONTINUE", run_id: 6 }).effects, []);
+
+  const continued = reduceTask(state, { type: "CONTINUE", run_id: 7 });
+  assert.equal(continued.nextState.status, "running");
+  assert.equal(continued.nextState.run_id, 8);
+  assert.equal(continued.nextState.request_id, null);
+  assert.ok(continued.effects.some((effect) => effect.type === "REQUEST_STEP" && effect.run_id === 8));
+  const fresh = reduceTask(continued.nextState, {
+    type: "GUIDE_STEP", run_id: 8, step: 2,
+    action: { ...oldAction, snapshot_id: "s-fresh", element_id: 9 },
+    message: "Fresh target", amber_warning: false, log_entry: "Step 2",
+  });
+  assert.ok(fresh.effects.some((effect) => effect.type === "SHOW_GUIDE" && effect.action.snapshot_id === "s-fresh"));
+  assert.deepEqual(reduceTask(fresh.nextState, { ...oldSignal, run_id: 8 }).effects, []);
+  assert.equal(reduceTask(fresh.nextState, { ...oldSignal, run_id: 8, snapshot_id: "s-fresh" }).nextState.status, "running");
+
+  const question = reduceTask({ ...waiting, reason: "question", message: "What is the date?" },
+    { type: "WORKER_RESTART" });
+  assert.equal(question.nextState.message, "What is the date?", "a waiting question still needs its reply");
+});
+
+test("interrupted task creation restarts from CREATE_TASK on resume, focus return, and popup changes", () => {
+  const start = reduceTask(INITIAL_TASK_SESSION, { type: "START", goal: "Find bus", mode: "guide", tab_id: 1 });
+  const work = (effects) => effects.filter((effect) => effect.type === "CREATE_TASK" || effect.type === "REQUEST_STEP");
+  const expectCreate = (result, tabId = 1) => {
+    assert.equal(result.nextState.tab_id, tabId);
+    assert.equal(result.nextState.task_id, null);
+    assert.deepEqual(work(result.effects), [{
+      type: "CREATE_TASK", run_id: result.nextState.run_id, goal: "Find bus", mode: result.nextState.mode,
+    }]);
+  };
+  expectCreate(start);
+
+  const paused = reduceTask(start.nextState, { type: "PAUSE" });
+  assert.deepEqual(work(paused.effects), []);
+  expectCreate(reduceTask(paused.nextState, { type: "RESUME" }));
+
+  const restarted = reduceTask(start.nextState, { type: "WORKER_RESTART" });
+  assert.equal(restarted.nextState.status, "paused");
+  assert.deepEqual(work(restarted.effects), []);
+  expectCreate(reduceTask(restarted.nextState, { type: "RESUME" }));
+
+  const away = reduceTask(start.nextState, { type: "TAB_SWITCHED", active_tab_id: 99 });
+  assert.deepEqual(work(away.effects), []);
+  const back = reduceTask(away.nextState, { type: "TAB_SWITCHED", active_tab_id: 1 });
+  expectCreate(back);
+  assert.deepEqual(work(reduceTask(back.nextState, { type: "TAB_SWITCHED", active_tab_id: 1 }).effects), []);
+
+  // Pausing away from the task tab cannot create until focus returns, and
+  // focus changes while paused never start work by themselves.
+  const pausedAway = reduceTask(away.nextState, { type: "PAUSE" });
+  const resumedAway = reduceTask(pausedAway.nextState, { type: "RESUME" });
+  assert.equal(resumedAway.nextState.waiting_for_tab_focus, true);
+  assert.deepEqual(work(resumedAway.effects), []);
+  expectCreate(reduceTask(resumedAway.nextState, { type: "TAB_SWITCHED", active_tab_id: 1 }));
+  const returnedWhilePaused = reduceTask(pausedAway.nextState, { type: "TAB_SWITCHED", active_tab_id: 1 });
+  assert.deepEqual(work(returnedWhilePaused.effects), []);
+  expectCreate(reduceTask(returnedWhilePaused.nextState, { type: "RESUME" }));
+
+  const popup = reduceTask(start.nextState, { type: "TAB_CREATED", tab_id: 2, opener_tab_id: 1 });
+  expectCreate(popup, 2);
+  expectCreate(reduceTask(popup.nextState, { type: "TAB_CLOSED", tab_id: 2 }));
+  const pausedPopup = reduceTask(paused.nextState, { type: "TAB_CREATED", tab_id: 2, opener_tab_id: 1 });
+  assert.deepEqual(work(pausedPopup.effects), []);
+  assert.deepEqual(work(reduceTask(pausedPopup.nextState, { type: "TAB_CLOSED", tab_id: 2 }).effects), []);
+
+  const stopped = reduceTask(start.nextState, { type: "STOP" });
+  for (const event of [
+    { type: "RESUME" },
+    { type: "TAB_SWITCHED", active_tab_id: 1 },
+    { type: "TAB_CREATED", tab_id: 2, opener_tab_id: 1 },
+  ] as const) assert.deepEqual(work(reduceTask(stopped.nextState, event).effects), []);
+});
+
+test("task creation claims only the current ID and ends known stale or competing replies", () => {
+  const started = reduceTask(INITIAL_TASK_SESSION, { type: "START", goal: "G", mode: "do", tab_id: 1 }).nextState;
+  const createdEvent = { type: "TASK_CREATED", run_id: started.run_id, task_id: "task-a" } as const;
+  const created = reduceTask(started, createdEvent);
+  assert.equal(created.nextState.task_id, "task-a");
+  assert.deepEqual(created.effects.filter((effect) => effect.type === "REQUEST_STEP"), [
+    { type: "REQUEST_STEP", run_id: started.run_id, mode: "do" },
+  ]);
+  assert.deepEqual(reduceTask(created.nextState, createdEvent).effects, []);
+  const competing = reduceTask(created.nextState, { ...createdEvent, task_id: "task-b" });
+  assert.equal(competing.nextState, created.nextState);
+  assert.deepEqual(competing.effects, [{ type: "END_TASK", task_id: "task-b", status: "stopped", failure_reason: null }]);
+
+  for (const event of [
+    { type: "STOP" }, { type: "PAUSE" }, { type: "WORKER_RESTART" },
+    { type: "TAB_SWITCHED", active_tab_id: 99 }, { type: "TAB_CREATED", tab_id: 2, opener_tab_id: 1 },
+  ] as const) {
+    const interrupted = reduceTask(started, event).nextState;
+    const stale = reduceTask(interrupted, createdEvent);
+    assert.equal(stale.nextState, interrupted);
+    assert.deepEqual(stale.effects, [{ type: "END_TASK", task_id: "task-a", status: "stopped", failure_reason: null }]);
+  }
+});
+
 test("tab switch waits/resumes, popup follows openerTabId, tab close ends task, restricted URL pauses", () => {
   const running = {
     ...INITIAL_TASK_SESSION,
@@ -1914,4 +2342,58 @@ test("tab switch waits/resumes, popup follows openerTabId, tab close ends task, 
   );
   assert.equal(replaced.nextState.tab_id, 5);
   assert.deepEqual(replaced.nextState.tab_stack, []);
+});
+
+test("only a newly tracked opener popup defers its first complete blank document", () => {
+  const blank = { url: "about:blank", status: "complete" };
+  const local = { url: "https://example.test/popup", status: "complete" };
+  assert.equal(canReadTabDocument(blank, true), false);
+  assert.equal(canReadTabDocument({ status: "complete" }, true), false);
+  assert.equal(canReadTabDocument({ ...blank, pendingUrl: local.url }, true), false);
+  assert.equal(canReadTabDocument({ ...local, status: "loading" }, true), false);
+  assert.equal(canReadTabDocument(local, true), true);
+  // Ordinary later about:blank still reaches the normal restricted-URL check.
+  assert.equal(canReadTabDocument(blank, false), true);
+  assert.equal(isRestrictedUrl(blank.url), true);
+
+  const running = { ...INITIAL_TASK_SESSION, tab_id: 1, status: "running", run_id: 2 };
+  const opened = reduceTask(running, {
+    type: "TAB_CREATED", tab_id: 3, opener_tab_id: 1, awaiting_initial_navigation: true,
+  }).nextState;
+  assert.deepEqual(opened.pending_initial_popup_ids, [3]);
+  assert.deepEqual(reduceTask(opened, { type: "POPUP_READY", run_id: 2, tab_id: 3 }).effects, []);
+  assert.deepEqual(reduceTask(opened, { type: "POPUP_READY", run_id: 3, tab_id: 3 }).nextState.pending_initial_popup_ids, []);
+  assert.deepEqual(reduceTask(opened, { type: "TAB_CLOSED", tab_id: 3 }).nextState.pending_initial_popup_ids, []);
+});
+
+test("only the active tab in the currently focused browser window qualifies", async () => {
+  let focused = 7;
+  const getFocusedWindow = async () => ({ id: focused, focused: focused !== 0 });
+  const getActiveTab = async (windowId: number) => ({ id: windowId * 10 });
+  assert.equal(await resolveFocusedTabId(getFocusedWindow, getActiveTab), 70);
+  focused = 8;
+  assert.equal(await resolveFocusedTabId(getFocusedWindow, getActiveTab), 80);
+  focused = 7;
+  assert.equal(await resolveFocusedTabId(getFocusedWindow, getActiveTab), 70, "window focus alone restores the task tab");
+  assert.equal(await resolveFocusedTabId(getFocusedWindow, async (windowId) => {
+    focused = 8;
+    return { id: windowId * 10 };
+  }), null, "ignore a target sampled from a window that lost focus");
+  focused = 0;
+  assert.equal(await resolveFocusedTabId(getFocusedWindow, getActiveTab), null);
+});
+
+test("Confirm goes stale if navigation starts before or during the live target check", async () => {
+  const url = "https://example.test/confirm";
+  const binding = { run_id: 2, snapshot_id: "s1", element_id: 1, url, fingerprint: "f" };
+  const initial = { active: true, url, status: "complete" };
+  const navigating = { ...initial, pendingUrl: url, status: "loading" };
+  assert.equal(await verifyFocusedConfirm(binding, () => true, async () => navigating, async () => {
+    assert.fail("must not check an outgoing document");
+  }), "stale");
+  let next = initial;
+  assert.equal(await verifyFocusedConfirm(binding, () => true, async () => next, async () => {
+    next = navigating;
+    return true;
+  }), "stale");
 });

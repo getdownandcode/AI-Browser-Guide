@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { MeadowRiseBackdrop } from "../components/ui/meadow-rise-backdrop";
 import type {
+  ConfirmBinding,
+  ConfirmDecision,
   Mode,
   ObserveDebugResult,
   PanelToWorkerMessage,
@@ -27,7 +29,10 @@ interface ObserveOutcome {
 interface TaskSnapshot {
   run_id: number;
   status: TaskStatus;
+  reason: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>["reason"];
+  guide_warning: boolean;
   message: string | null;
+  pending_confirm: ConfirmBinding | null;
   ui_log: string[];
   last_error: string | null;
 }
@@ -35,7 +40,10 @@ interface TaskSnapshot {
 const INITIAL_TASK: TaskSnapshot = {
   run_id: 0,
   status: "idle",
+  reason: null,
+  guide_warning: false,
   message: null,
+  pending_confirm: null,
   ui_log: [],
   last_error: null,
 };
@@ -46,7 +54,10 @@ function toTaskSnapshot(
   return {
     run_id: msg.run_id,
     status: msg.status,
+    reason: msg.reason,
+    guide_warning: msg.reason === "guide_action" && msg.amber_warning,
     message: msg.message,
+    pending_confirm: msg.pending_confirm,
     ui_log: msg.ui_log,
     last_error: msg.last_error,
   };
@@ -131,6 +142,7 @@ export function App() {
   const [observing, setObserving] = useState(false);
   const [taskState, setTaskState] = useState<TaskSnapshot>(INITIAL_TASK);
   const [starting, setStarting] = useState(false);
+  const [confirmingRun, setConfirmingRun] = useState<number | null>(null);
 
   const applyStateUpdate = (
     msg: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>,
@@ -159,10 +171,22 @@ export function App() {
     taskState.status === "paused";
 
   async function sendControl(
-    message: Extract<PanelToWorkerMessage, { type: "PAUSE" | "RESUME" | "STOP" }>,
+    message: Extract<PanelToWorkerMessage, { type: "PAUSE" | "RESUME" | "STOP" | "CONTINUE" }>,
   ) {
     const response = await sendTaskCommand(message);
     if (response) applyStateUpdate(response);
+  }
+
+  async function confirmTarget(decision: ConfirmDecision) {
+    const runId = taskState.run_id;
+    if (!taskState.pending_confirm || confirmingRun === runId) return;
+    setConfirmingRun(runId);
+    try {
+      const response = await sendTaskCommand({ type: "CONFIRM", run_id: runId, decision });
+      if (response) applyStateUpdate(response);
+    } finally {
+      setConfirmingRun((running) => running === runId ? null : running);
+    }
   }
 
   function changeMode(nextMode: Mode) {
@@ -335,6 +359,44 @@ export function App() {
                   {entry}
                 </p>
               ))}
+                {taskState.message && (
+                  <p className={taskState.guide_warning
+                    ? "step-log__entry step-log__warning" : "step-log__entry"}>
+                    {taskState.message}
+                  </p>
+                )}
+                {taskState.status === "waiting_user" && !taskState.pending_confirm &&
+                  (taskState.reason === "guide_action" || taskState.reason === "safety") && (
+                    <div className="task-buttons">
+                      <button
+                        type="button"
+                        className="control-button"
+                        onClick={() => void sendControl({ type: "CONTINUE", run_id: taskState.run_id })}
+                      >
+                        Continue
+                      </button>
+                    </div>
+                  )}
+                {taskState.pending_confirm && (
+                  <div className="task-buttons">
+                    <button
+                      type="button"
+                      className="control-button"
+                      onClick={() => void confirmTarget("approve")}
+                      disabled={confirmingRun === taskState.run_id}
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      className="control-button"
+                      onClick={() => void confirmTarget("reject")}
+                      disabled={confirmingRun === taskState.run_id}
+                    >
+                      Reject
+                    </button>
+                  </div>
+                )}
               {taskState.last_error && (
                 <p className="step-log__error">{taskState.last_error}</p>
               )}

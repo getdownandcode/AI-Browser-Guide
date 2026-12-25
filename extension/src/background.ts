@@ -1,5 +1,7 @@
 import type {
   Action,
+  ConfirmBinding,
+  ContentToWorkerMessage,
   Mode,
   ObserveDebugResult,
   PageState,
@@ -9,12 +11,18 @@ import type {
   WorkerToPanelMessage,
 } from "./core/messages";
 import {
+  confirmFocusIsCurrent, noteConfirmFocus, sameConfirmBinding, verifyFocusedConfirm,
+  type ConfirmFocusObservation, type ConfirmFocusScope,
+} from "./core/confirm";
+import {
   isAction,
   isTrustedExtensionSender,
   validateMessage,
   validateMessageForRun,
 } from "./core/messages";
 import { isRestrictedUrl } from "./core/restricted-urls";
+import { stripUrlQueryAndFragment } from "./core/page-observer";
+import { canReadTabDocument, isInitialBlankDocument, resolveFocusedTabId } from "./core/tab-lifecycle";
 import {
   INITIAL_TASK_SESSION,
   fetchStepWithRetry,
@@ -26,8 +34,11 @@ import {
 
 // Match docs/edges.md silence threshold so a native alert/confirm cannot hang forever.
 const PING_TIMEOUT_MS = 10_000;
+// Browser navigation is separate from the content script's 5-second DOM settle.
+const NAVIGATION_WAIT_MS = 15_000;
 const BACKEND_URL = "http://127.0.0.1:8000";
 const SESSION_STATE_KEY = "task_session_state";
+const AMBER_WARNING = "This may submit or pay. Check first.";
 
 type PingAttempt = "pong" | "missing" | "timeout";
 type StateUpdatedMessage = Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>;
@@ -35,6 +46,13 @@ type StateUpdatedMessage = Extract<WorkerToPanelMessage, { type: "STATE_UPDATED"
 // Service worker is the sole writer of storage.session; mirrors current run state in memory.
 let currentState: TaskSessionState = INITIAL_TASK_SESSION;
 let activeFetchAbort: AbortController | null = null;
+let activeNavigationWait: AbortController | null = null;
+let creatingRunId: RunId | null = null;
+let focusEventSequence = 0;
+// Transient: worker restart always clears the pending confirmation.
+let confirmFocus: ConfirmFocusScope | null = null;
+// Only a genuine Guide step accepts page signals; GUIDE also renders Do warnings.
+let activeGuide: { runId: RunId; tabId: number; snapshotId: string } | null = null;
 let loadedFromSession = false;
 let startupRecoveryPromise: Promise<void> | null = null;
 
@@ -55,7 +73,7 @@ async function recoverOnStartup(): Promise<void> {
         const { nextState, effects } = reduceTask(currentState, { type: "WORKER_RESTART" });
         currentState = nextState;
         for (const effect of effects) {
-          await runEffect(effect);
+          await runEffect(effect, nextState.run_id);
         }
       }
     })();
@@ -105,12 +123,14 @@ function emitPanelState(state: TaskSessionState): void {
 function abortInFlightFetch(): void {
   activeFetchAbort?.abort();
   activeFetchAbort = null;
+  activeNavigationWait?.abort();
+  activeNavigationWait = null;
 }
 
-async function sendClearCursor(tabId: number | null, runId: RunId): Promise<void> {
+function sendClearCursor(tabId: number | null, runId: RunId): void {
   if (tabId === null) return;
   const message: WorkerToContentMessage = { type: "CLEAR_CURSOR", run_id: runId };
-  await chrome.tabs.sendMessage(tabId, message).catch(() => {});
+  void chrome.tabs.sendMessage(tabId, message, { frameId: 0 }).catch(() => {});
 }
 
 async function sendEndTask(
@@ -131,22 +151,43 @@ async function sendEndTask(
 
 async function dispatch(event: TaskEvent): Promise<StateUpdatedMessage> {
   await recoverOnStartup();
-  const { nextState, effects } = reduceTask(currentState, event);
+  // A raw browser focus event may invalidate an already-returned live check
+  // while this dispatch was awaiting startup/another event.
+  if (event.type === "CONFIRM_TARGET_CHECKED" && !confirmFocusIsCurrent(confirmFocus, event.binding)) {
+    return toPanelMessage(currentState);
+  }
+  let { nextState, effects } = reduceTask(currentState, event);
+  // If a loss arrived while the safety-stop dispatch itself was queued, the
+  // first scoped event may have found no pending binding yet. Discard it here
+  // before displaying a confirmation that can no longer be approved.
+  if (event.type === "SAFETY_STOP" && event.pending_confirm && nextState.pending_confirm &&
+      sameConfirmBinding(event.pending_confirm, nextState.pending_confirm) &&
+      !confirmFocusIsCurrent(confirmFocus, nextState.pending_confirm) && nextState.tab_id !== null) {
+    ({ nextState, effects } = reduceTask(nextState, {
+      type: "CONFIRM_FOCUS_LOST", binding: nextState.pending_confirm, tab_id: nextState.tab_id,
+    }));
+    void refreshBrowserFocus();
+  }
   currentState = nextState;
+  if (confirmFocus && (nextState.run_id !== confirmFocus.binding.run_id ||
+      (nextState.status === "waiting_user" && !nextState.pending_confirm))) confirmFocus = null;
 
   for (const effect of effects) {
-    await runEffect(effect);
+    await runEffect(effect, nextState.run_id);
   }
   return toPanelMessage(currentState);
 }
 
-async function runEffect(effect: TaskEffect): Promise<void> {
+async function runEffect(effect: TaskEffect, transitionRunId: RunId): Promise<void> {
   switch (effect.type) {
     case "ABORT_FETCH":
       abortInFlightFetch();
       return;
     case "CLEAR_CURSOR":
-      await sendClearCursor(effect.tab_id ?? currentState.tab_id, currentState.run_id);
+      if (effect.tab_id !== undefined || currentState.run_id === transitionRunId) {
+        sendClearCursor(effect.tab_id !== undefined ? effect.tab_id : currentState.tab_id,
+          effect.run_id ?? transitionRunId);
+      }
       return;
     case "REINJECT_AND_READ":
       await handleReinjectAndReadEffect(effect.run_id, effect.tab_id);
@@ -165,6 +206,9 @@ async function runEffect(effect: TaskEffect): Promise<void> {
       return;
     case "SHOW_GUIDE":
       await handleShowGuideEffect(effect.run_id, effect.action, effect.amber_warning);
+      return;
+    case "VERIFY_CONFIRM":
+      await verifyConfirmEffect(effect.tab_id, effect.binding);
       return;
     case "END_TASK":
       void sendEndTask(effect.task_id, effect.status, effect.failure_reason);
@@ -207,6 +251,7 @@ async function sendToTabWithTimeout<T>(
   message: WorkerToContentMessage,
   timeoutResult: T,
   mapResponse: (response: unknown) => T,
+  documentId?: string,
 ): Promise<T> {
   let timerId: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<T>((resolve) => {
@@ -215,7 +260,7 @@ async function sendToTabWithTimeout<T>(
 
   try {
     const request = chrome.tabs
-      .sendMessage(tabId, message)
+      .sendMessage(tabId, message, documentId ? { documentId } : { frameId: 0 })
       .then(mapResponse)
       .catch(() => mapResponse(undefined));
     return await Promise.race([request, timeoutPromise]);
@@ -235,6 +280,7 @@ async function observeTab(
   tabId: number,
   runId: RunId,
   snapshotId: string,
+  documentId?: string,
 ): Promise<PageState | null> {
   const message: WorkerToContentMessage = {
     type: "OBSERVE",
@@ -244,9 +290,145 @@ async function observeTab(
   };
   return sendToTabWithTimeout<PageState | null>(tabId, message, null, (response) => {
     const validated = validateMessageForRun(response, runId);
-    if (!validated.ok || validated.message.type !== "PAGE_STATE") return null;
+    if (!validated.ok || validated.message.type !== "PAGE_STATE" ||
+        validated.message.page_state.snapshot_id !== snapshotId) return null;
     return validated.message.page_state;
+  }, documentId);
+}
+
+async function checkActionSafety(tabId: number, runId: RunId, action: Action) {
+  type Result = Extract<ContentToWorkerMessage, { type: "ACTION_SAFETY_RESULT" }>;
+  const message: WorkerToContentMessage = {
+    type: "CHECK_ACTION_SAFETY",
+    run_id: runId,
+    snapshot_id: action.snapshot_id,
+    action: { action: action.action, element_id: action.element_id, press_enter: action.press_enter },
+  };
+  return sendToTabWithTimeout<Result | null>(tabId, message, null, (response) => {
+    const result = validateMessageForRun(response, runId);
+    if (!result.ok || result.message.type !== "ACTION_SAFETY_RESULT" ||
+        result.message.snapshot_id !== action.snapshot_id ||
+        (result.message.binding && result.message.binding.element_id !== action.element_id)) return null;
+    return result.message;
   });
+}
+
+async function verifyConfirmEffect(tabId: number, binding: ConfirmBinding): Promise<void> {
+  const current = (): boolean =>
+    currentState.tab_id === tabId && currentState.run_id === binding.run_id &&
+    currentState.status === "waiting_user" && currentState.reason === "safety" &&
+    confirmFocusIsCurrent(confirmFocus, binding) &&
+    currentState.pending_confirm !== null && sameConfirmBinding(currentState.pending_confirm, binding);
+  const readTab = async () => {
+    const focusedId = await readFocusedTabId();
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    return tab && { ...tab, active: tab.active && focusedId === tabId };
+  };
+  const outcome = await verifyFocusedConfirm(binding, current, readTab, () => sendToTabWithTimeout(
+    tabId,
+    { type: "CHECK_CONFIRM_TARGET", run_id: binding.run_id, binding },
+    false,
+    (response) => {
+      const result = validateMessageForRun(response, binding.run_id);
+      return result.ok && result.message.type === "CONFIRM_TARGET_RESULT" && result.message.valid;
+    },
+  ));
+  if (!current() || outcome === "cancelled") return;
+  if (outcome === "tab_closed") {
+    await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+    return;
+  }
+  await dispatch({
+    type: "CONFIRM_TARGET_CHECKED", binding, valid: outcome === "valid", tab_active: outcome !== "inactive",
+  });
+  if (outcome === "inactive") {
+    // A rapid return to the tab could precede the reducer's wait transition.
+    // Reconcile once so that an already-active resumed tab won't wait forever.
+    const waiting = () => currentState.tab_id === tabId && currentState.run_id === binding.run_id + 1 &&
+      currentState.status === "running" && currentState.waiting_for_tab_focus;
+    if (!waiting()) return;
+    const tab = await readTab();
+    if (!waiting()) return;
+    if (!tab) await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+    else if (tab.active) await dispatch({ type: "TAB_SWITCHED", active_tab_id: tabId });
+  }
+}
+
+type NavigationResult =
+  | { kind: "ready"; tab: chrome.tabs.Tab }
+  | { kind: "closed" }
+  | { kind: "timeout" }
+  | { kind: "cancelled" };
+
+/** Wait for a readable document, never the temporary blank from a just-opened popup. */
+function waitForTabLoad(
+  tab: chrome.tabs.Tab, awaitingInitialPopup: boolean, signal: AbortSignal,
+): Promise<NavigationResult> {
+  const tabId = tab.id;
+  if (signal.aborted) return Promise.resolve({ kind: "cancelled" });
+  if (tabId === undefined) return Promise.resolve({ kind: "closed" });
+  const ready = (candidate: chrome.tabs.Tab): boolean => canReadTabDocument(candidate, awaitingInitialPopup);
+  if (ready(tab)) return Promise.resolve({ kind: "ready", tab });
+  return new Promise((resolve) => {
+    let finished = false;
+    const finish = (result: NavigationResult): void => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+    const onAbort = (): void => finish({ kind: "cancelled" });
+    const onUpdated = (id: number, _change: chrome.tabs.OnUpdatedInfo, fresh: chrome.tabs.Tab): void => {
+      if (id === tabId && ready(fresh)) {
+        finish({ kind: "ready", tab: fresh });
+      }
+    };
+    const onRemoved = (id: number): void => {
+      if (id === tabId) finish({ kind: "closed" });
+    };
+    const timer = setTimeout(() => {
+      void chrome.tabs.get(tabId).then((fresh) => {
+        // Never infer that an in-progress load committed merely because time ran out.
+        finish(ready(fresh) ? { kind: "ready", tab: fresh } : { kind: "timeout" });
+      }, () => finish({ kind: "closed" }));
+    }, NAVIGATION_WAIT_MS);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    signal.addEventListener("abort", onAbort, { once: true });
+    // The tab may have finished before the listeners were registered.
+    void chrome.tabs.get(tabId).then((fresh) => {
+      if (ready(fresh)) finish({ kind: "ready", tab: fresh });
+    }, () => finish({ kind: "closed" }));
+  });
+}
+
+type TabDocument = { id: string; url: string };
+
+/** Chrome's identity distinguishes even same-URL full reloads. Read no page fields. */
+async function identifyDocument(tabId: number): Promise<TabDocument | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), PING_TIMEOUT_MS); });
+  try {
+    const identify = chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      injectImmediately: true,
+      func: () => document.URL,
+    }).then(([result]) => {
+      if (!result?.documentId || typeof result.result !== "string") return null;
+      return { id: result.documentId, url: result.result };
+    }).catch(() => null);
+    return await Promise.race([identify, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function matchesActiveGuide(tabId: number | undefined, runId: RunId, snapshotId?: string): boolean {
+  return activeGuide?.tabId === tabId && activeGuide?.runId === runId &&
+    (snapshotId === undefined || activeGuide?.snapshotId === snapshotId);
 }
 
 function formatStepEntry(step: number, action: Action, page: PageState): string {
@@ -263,6 +445,45 @@ function formatStepEntry(step: number, action: Action, page: PageState): string 
 
 function isRunStale(runId: number): boolean {
   return currentState.run_id !== runId || currentState.status !== "running";
+}
+
+function readFocusedTabId(): Promise<number | null> {
+  return resolveFocusedTabId(
+    () => chrome.windows.getLastFocused({ windowTypes: ["normal", "popup"] }),
+    async (windowId) => (await chrome.tabs.query({ active: true, windowId }))[0],
+  );
+}
+
+async function refreshBrowserFocus(): Promise<void> {
+  const sequence = ++focusEventSequence;
+  await recoverOnStartup();
+  const activeTabId = await readFocusedTabId();
+  if (sequence !== focusEventSequence) return;
+  await dispatch({ type: "TAB_SWITCHED", active_tab_id: activeTabId });
+}
+
+function observeConfirmFocus(observation: ConfirmFocusObservation): void {
+  const scope = confirmFocus;
+  if (!scope || scope.binding.run_id !== currentState.run_id || scope.tabId !== currentState.tab_id ||
+      scope.lost) return;
+  const next = noteConfirmFocus(scope, observation);
+  if (next === scope) return;
+  // Latch synchronously, before a latest-wins async focus query can coalesce
+  // A → B → A into just A. Never let the old live check approve this run.
+  confirmFocus = next;
+  void dispatch({
+    type: "CONFIRM_FOCUS_LOST", binding: scope.binding, tab_id: scope.tabId,
+  }).then(() => refreshBrowserFocus());
+}
+
+async function stepTabIsFocused(runId: RunId, tabId: number): Promise<boolean> {
+  const activeTabId = await readFocusedTabId();
+  if (isRunStale(runId)) return false;
+  if (activeTabId === tabId) return true;
+  await dispatch({ type: "TAB_SWITCHED", active_tab_id: activeTabId });
+  // Do not miss a focus return that overtook this asynchronous query.
+  void refreshBrowserFocus();
+  return false;
 }
 
 function failRun(
@@ -284,72 +505,99 @@ function failRun(
 
 async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): Promise<void> {
   const tabId = currentState.tab_id;
-  if (tabId === null) {
-    await failRun(runId, "unsupported_page", null, "Open a normal http(s) page first.", "Open a normal http(s) page first.");
-    return;
-  }
-
-  let tab: chrome.tabs.Tab;
+  const current = (): boolean => !isRunStale(runId) &&
+    currentState.tab_id === tabId && currentState.task_id === null && !currentState.waiting_for_tab_focus;
+  if (!current() || creatingRunId === runId) return;
+  creatingRunId = runId;
   try {
-    tab = await chrome.tabs.get(tabId);
-  } catch {
-    await failRun(runId, "tab_closed", "tab_closed", "Task tab was closed.", "Task tab was closed.");
-    return;
-  }
-  if (isRunStale(runId)) return;
-
-  const pingResult = await pingTab(tab, runId);
-  if (isRunStale(runId)) return;
-  if (pingResult !== "connected") {
-    await failRun(
-      runId,
-      pingResult,
-      null,
-      pingResult === "unsupported_page"
-        ? "This page is restricted (unsupported_page)."
-        : "Could not reach the page (injection_failed). Reload the tab and try again.",
-    );
-    return;
-  }
-
-  abortInFlightFetch();
-  const controller = new AbortController();
-  activeFetchAbort = controller;
-
-  let taskId: string;
-  try {
-    const resp = await fetch(`${BACKEND_URL}/tasks`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ goal, mode, profile_keys: [] }),
-      signal: controller.signal,
-    });
-    if (isRunStale(runId) || controller.signal.aborted) return;
-    if (!resp.ok) {
-      await failRun(runId, "backend_error", "backend_error", `Backend /tasks returned HTTP ${resp.status}.`, `Failed: backend_error (${resp.status})`);
+    if (tabId === null || !goal.trim()) {
+      await failRun(runId, "unsupported_page", null,
+        tabId === null ? "Open a normal http(s) page first." : "Task goal is missing. Start a new task.");
       return;
     }
-    const data = (await resp.json()) as { task_id?: unknown };
-    if (typeof data.task_id === "string" && data.task_id && (isRunStale(runId) || controller.signal.aborted)) {
-      void sendEndTask(data.task_id, "stopped", null);
+    const fetched = await chrome.tabs.get(tabId).catch(() => null);
+    if (!current()) return;
+    if (!fetched) {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
       return;
     }
-    if (isRunStale(runId) || controller.signal.aborted) return;
-    if (typeof data.task_id !== "string" || !data.task_id) {
-      await failRun(runId, "backend_error", "backend_error", "Backend /tasks returned an invalid task_id.");
+    if (!await stepTabIsFocused(runId, tabId) || !current()) return;
+    const loading = new AbortController();
+    activeNavigationWait = loading;
+    const awaitingInitialPopup = currentState.pending_initial_popup_ids.includes(tabId);
+    const navigation = await waitForTabLoad(fetched, awaitingInitialPopup, loading.signal);
+    if (activeNavigationWait === loading) activeNavigationWait = null;
+    if (!current() || navigation.kind === "cancelled") return;
+    if (navigation.kind === "closed") {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
       return;
     }
-    taskId = data.task_id;
-  } catch (error) {
-    if (isRunStale(runId) || controller.signal.aborted) return;
-    console.error("Failed to create task:", error);
-    await failRun(runId, "backend_error", "backend_error", "Could not reach backend at http://127.0.0.1:8000.");
-    return;
+    if (navigation.kind === "timeout") {
+      await failRun(runId, "timeout", null, "Page navigation has not finished. Wait for the page to open, then restart the task.");
+      return;
+    }
+    if (!await stepTabIsFocused(runId, tabId) || !current()) return;
+    if (awaitingInitialPopup) {
+      await dispatch({ type: "POPUP_READY", run_id: runId, tab_id: tabId });
+      if (!current()) return;
+    }
+    const pingResult = await pingTab(navigation.tab, runId);
+    if (!current()) return;
+
+    const fresh = await chrome.tabs.get(tabId).catch(() => null);
+    if (!current()) return;
+    if (!fresh) {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      return;
+    }
+    if (!await stepTabIsFocused(runId, tabId) || !current()) return;
+    if (pingResult !== "connected") {
+      await failRun(
+        runId,
+        pingResult,
+        null,
+        pingResult === "unsupported_page"
+          ? "This page is restricted (unsupported_page)."
+          : "Could not reach the page (injection_failed). Reload the tab and try again.",
+      );
+      return;
+    }
+
+    abortInFlightFetch();
+    const controller = new AbortController();
+    activeFetchAbort = controller;
+    let taskId: string;
+    try {
+      const resp = await fetch(`${BACKEND_URL}/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ goal, mode, profile_keys: [] }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        if (current()) await failRun(runId, "backend_error", "backend_error", `Backend /tasks returned HTTP ${resp.status}.`, `Failed: backend_error (${resp.status})`);
+        return;
+      }
+      // Even a stale successful response may contain a task ID to clean up.
+      // The reducer claims it only if the corresponding run is still current.
+      const data = (await resp.json()) as { task_id?: unknown };
+      if (typeof data.task_id !== "string" || !data.task_id) {
+        if (current()) await failRun(runId, "backend_error", "backend_error", "Backend /tasks returned an invalid task_id.");
+        return;
+      }
+      taskId = data.task_id;
+    } catch (error) {
+      if (!current() || controller.signal.aborted) return;
+      console.error("Failed to create task:", error);
+      await failRun(runId, "backend_error", "backend_error", "Could not reach backend at http://127.0.0.1:8000.");
+      return;
+    } finally {
+      if (activeFetchAbort === controller) activeFetchAbort = null;
+    }
+    await dispatch({ type: "TASK_CREATED", run_id: runId, task_id: taskId });
   } finally {
-    if (activeFetchAbort === controller) activeFetchAbort = null;
+    if (creatingRunId === runId) creatingRunId = null;
   }
-
-  await dispatch({ type: "TASK_CREATED", run_id: runId, task_id: taskId });
 }
 
 async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void> {
@@ -357,30 +605,111 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   const taskId = currentState.task_id;
   if (tabId === null || taskId === null || isRunStale(runId)) return;
 
-  let tab: chrome.tabs.Tab;
-  try {
-    tab = await chrome.tabs.get(tabId);
-  } catch {
-    await failRun(runId, "tab_closed", "tab_closed", "Task tab was closed.", "Task tab was closed.");
-    return;
-  }
-  if (isRunStale(runId)) return;
-  if (isRestrictedUrl(tab.url)) {
-    await dispatch({ type: "RESTRICTED_PAGE", run_id: runId });
-    return;
-  }
-
   const snapshotId = `s-${runId}-${currentState.step + 1}`;
-  const pageState = await observeTab(tabId, runId, snapshotId);
-  if (isRunStale(runId)) return;
+  const requestId = crypto.randomUUID();
+  let pageState: PageState | null = null;
+  let pageWindowId: number | null = null;
+  let staleDocument = false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const fetched = await chrome.tabs.get(tabId).catch(() => null);
+    if (isRunStale(runId)) return;
+    if (!fetched) {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      return;
+    }
+    if (!await stepTabIsFocused(runId, tabId)) return;
+    const awaitingInitialPopup = currentState.pending_initial_popup_ids.includes(tabId);
+    const controller = new AbortController();
+    activeNavigationWait = controller;
+    const navigation = await waitForTabLoad(fetched, awaitingInitialPopup, controller.signal);
+    if (activeNavigationWait === controller) activeNavigationWait = null;
+    if (isRunStale(runId)) return;
+    if (navigation.kind === "cancelled") return;
+    if (navigation.kind === "closed") {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      return;
+    }
+    if (!await stepTabIsFocused(runId, tabId)) return;
+    if (navigation.kind === "timeout") {
+      await failRun(runId, "timeout", null, "The new page has not finished navigating. Wait for it to open, then restart the task.");
+      return;
+    }
+    const tab = navigation.tab;
+    if (awaitingInitialPopup) {
+      await dispatch({ type: "POPUP_READY", run_id: runId, tab_id: tabId });
+      if (isRunStale(runId)) return;
+    }
+    if (isRestrictedUrl(tab.url)) {
+      await dispatch({ type: "RESTRICTED_PAGE", run_id: runId });
+      return;
+    }
+    // Full navigation can invalidate a message in flight. Reconnect once to
+    // the replacement document and re-read rather than failing immediately.
+    if (attempt > 0) {
+      const result = await pingTab(tab, runId);
+      if (isRunStale(runId)) return;
+      if (result !== "connected") break;
+    }
+    const originalDocument = await identifyDocument(tabId);
+    if (isRunStale(runId)) return;
+    if (!await stepTabIsFocused(runId, tabId)) return;
+    const beforeRead = await chrome.tabs.get(tabId).catch(() => null);
+    if (isRunStale(runId)) return;
+    if (!beforeRead) {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      return;
+    }
+    if (!beforeRead.active) {
+      if (!await stepTabIsFocused(runId, tabId)) return;
+      staleDocument = true;
+      continue;
+    }
+    if (!originalDocument || beforeRead.pendingUrl || beforeRead.status === "loading" ||
+        beforeRead.url !== originalDocument.url) {
+      staleDocument = true;
+      continue;
+    }
+    const observed = await observeTab(tabId, runId, snapshotId, originalDocument.id);
+    if (isRunStale(runId)) return;
+    if (!observed) continue;
+
+    await dispatch({ type: "SET_REQUEST_ID", run_id: runId, request_id: requestId });
+    if (isRunStale(runId)) return;
+
+    // Recheck after observation AND persistence, immediately before the POST.
+    // Never accept a reply from a previous document, even at the same URL.
+    const liveDocument = await identifyDocument(tabId);
+    if (isRunStale(runId)) return;
+    if (!await stepTabIsFocused(runId, tabId)) return;
+    const beforePost = await chrome.tabs.get(tabId).catch(() => null);
+    if (isRunStale(runId)) return;
+    if (!beforePost) {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      return;
+    }
+    if (!beforePost.active) {
+      if (!await stepTabIsFocused(runId, tabId)) return;
+      staleDocument = true;
+      continue;
+    }
+    if (beforePost.pendingUrl || beforePost.status === "loading" || !liveDocument ||
+        liveDocument.id !== originalDocument.id || liveDocument.url !== originalDocument.url ||
+        beforePost.url !== liveDocument.url ||
+        observed.url !== stripUrlQueryAndFragment(liveDocument.url)) {
+      staleDocument = true;
+      continue;
+    }
+    pageState = observed;
+    pageWindowId = beforePost.windowId;
+    break;
+  }
   if (!pageState) {
-    await failRun(runId, "not_found", null, "Could not read interactive elements from this page.", "Failed: could not read page");
+    await failRun(runId, staleDocument ? "stale_snapshot" : "not_found", null,
+      staleDocument
+        ? "The page changed before I could read it safely. Wait for navigation to finish, then restart the task."
+        : "Could not read interactive elements from this page.");
     return;
   }
-
-  const requestId = crypto.randomUUID();
-  await dispatch({ type: "SET_REQUEST_ID", run_id: runId, request_id: requestId });
-  if (isRunStale(runId)) return;
 
   abortInFlightFetch();
   const controller = new AbortController();
@@ -402,6 +731,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   }
 
   if (outcome.kind === "aborted" || isRunStale(runId)) return;
+  if (!await stepTabIsFocused(runId, tabId)) return;
 
   if (outcome.kind === "rate_limited") {
     await dispatch({
@@ -472,13 +802,44 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     return;
   }
 
+  const check = action.element_id != null && (action.action === "click" ||
+    (action.action === "type" && action.press_enter === true));
+  const safety = check ? await checkActionSafety(tabId, runId, action) : null;
+  if (isRunStale(runId)) return;
+  if (!await stepTabIsFocused(runId, tabId)) return;
+  const needsWarning = check && safety?.status !== "clear";
+  if (needsWarning && mode === "do") {
+    if (isRunStale(runId)) return;
+    const binding = pageWindowId !== null ? safety?.binding ?? null : null;
+    confirmFocus = binding && pageWindowId !== null
+      ? { binding, tabId, windowId: pageWindowId, lost: false }
+      : null;
+    await dispatch({
+      type: "SAFETY_STOP",
+      run_id: runId,
+      step,
+      action,
+      pending_confirm: binding,
+      message: binding
+        ? safety?.target_label
+          ? `Confirm “${safety.target_label}”? It may submit or pay.`
+          : "Confirm this action? It may submit or pay."
+        : "Could not verify the exact target for confirmation. Complete the step manually if appropriate.",
+      log_entry: logEntry,
+    });
+    return;
+  }
+  const guideTarget = pageState.elements.find((element) => element.id === action.element_id);
+  activeGuide = mode === "guide" && guideTarget?.sensitive == null && guideTarget?.input_type !== "file"
+    ? { runId, tabId, snapshotId }
+    : null;
   await dispatch({
     type: "GUIDE_STEP",
     run_id: runId,
     step,
     action,
-    amber_warning: false,
-    message: action.reason || null,
+    amber_warning: needsWarning,
+    message: needsWarning ? AMBER_WARNING : action.reason || null,
     log_entry: logEntry,
   });
 }
@@ -492,8 +853,8 @@ async function handleShowGuideEffect(
   if (
     tabId === null ||
     currentState.run_id !== runId ||
-    action.element_id === undefined ||
-    action.element_id === null
+    currentState.status !== "waiting_user" ||
+    currentState.pending_action?.snapshot_id !== action.snapshot_id
   ) {
     return;
   }
@@ -509,7 +870,8 @@ async function handleShowGuideEffect(
     return (
       validated.ok &&
       validated.message.type === "GUIDE_EVENT" &&
-      validated.message.event === "occluded"
+      validated.message.event === "occluded" &&
+      validated.message.snapshot_id === action.snapshot_id
     );
   });
   if (occluded && currentState.run_id === runId && currentState.status === "waiting_user") {
@@ -522,13 +884,36 @@ async function handleReinjectAndReadEffect(runId: number, tabId: number): Promis
   try {
     tab = await chrome.tabs.get(tabId);
   } catch {
-    await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+    // Startup recovery must finish before a dispatched event can run.
+    void dispatch({ type: "TAB_CLOSED", tab_id: tabId });
     return;
   }
-  if (currentState.run_id !== runId || currentState.status !== "waiting_user") return;
+  const current = (): boolean => currentState.run_id === runId &&
+    currentState.status === "waiting_user" && currentState.tab_id === tabId;
+  const readyToRead = (candidate: chrome.tabs.Tab): boolean =>
+    candidate.active && candidate.status !== "loading" && !candidate.pendingUrl &&
+    !isRestrictedUrl(candidate.url);
+  // Recovery may happen during an unrelated activation or an in-progress
+  // navigation. Keep the manual fallback available; Continue will wait for
+  // the committed active document instead of reading an outgoing one here.
+  const initialFocus = await readFocusedTabId();
+  if (!current() || initialFocus !== tabId || !readyToRead(tab)) return;
   const pingResult = await pingTab(tab, runId);
-  if (pingResult !== "connected" || currentState.run_id !== runId) return;
-  await observeTab(tabId, runId, `s-${runId}-${currentState.step + 1}`);
+  if (pingResult !== "connected" || !current()) return;
+
+  const page = await identifyDocument(tabId);
+  if (!page || !current()) return;
+  const fresh = await chrome.tabs.get(tabId).catch(() => null);
+  if (!current()) return;
+  if (!fresh) {
+    void dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+    return;
+  }
+  const liveFocus = await readFocusedTabId();
+  if (!current() || liveFocus !== tabId || !readyToRead(fresh) || fresh.url !== page.url) return;
+  // The observation refreshes the content script only. Its element IDs must
+  // never be rebound to the plan from before the restart, or sent to the model.
+  await observeTab(tabId, runId, `s-${runId}-${currentState.step + 1}`, page.id);
 }
 
 async function handleTestPing(runId: RunId): Promise<PingResult> {
@@ -569,15 +954,31 @@ async function handleTestObserve(
 }
 
 // Browser tab lifecycle listeners (registered synchronously for MV3 wakeups).
-chrome.tabs.onActivated.addListener(({ tabId }) => {
-  void recoverOnStartup().then(() => dispatch({ type: "TAB_SWITCHED", active_tab_id: tabId }));
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  observeConfirmFocus({ type: "tab", tabId, windowId });
+  void refreshBrowserFocus();
+});
+
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  observeConfirmFocus({ type: "window", windowId });
+  void refreshBrowserFocus();
+});
+
+chrome.windows.onRemoved.addListener((windowId) => {
+  if (confirmFocus?.windowId === windowId) {
+    observeConfirmFocus({ type: "window", windowId: chrome.windows.WINDOW_ID_NONE });
+  }
+  // Closing a focused window can restore another without a focus-change event.
+  void refreshBrowserFocus();
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
-  if (tab.id === undefined || tab.openerTabId === undefined) return;
-  void recoverOnStartup().then(() =>
-    dispatch({ type: "TAB_CREATED", tab_id: tab.id as number, opener_tab_id: tab.openerTabId as number }),
-  );
+  const { id, openerTabId, url } = tab;
+  if (id === undefined || openerTabId === undefined) return;
+  void dispatch({
+    type: "TAB_CREATED", tab_id: id, opener_tab_id: openerTabId,
+    awaiting_initial_navigation: isInitialBlankDocument(url),
+  });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -585,29 +986,51 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  const nextUrl = changeInfo.url ?? (changeInfo.status === "loading" ? tab.url : undefined);
+  if (changeInfo.url === undefined && changeInfo.status !== "loading") return;
+  const nextUrl = changeInfo.url ?? tab.pendingUrl ?? tab.url;
   if (!nextUrl) return;
-  void recoverOnStartup().then(() =>
-    dispatch({
-      type: "TAB_NAVIGATED",
-      tab_id: tabId,
-      is_restricted: isRestrictedUrl(nextUrl),
-    }),
-  );
+  void recoverOnStartup().then(async () => {
+    // Only ignore blank updates for the opener-created popup's initial navigation.
+    if (currentState.pending_initial_popup_ids.includes(tabId)) {
+      if (isInitialBlankDocument(nextUrl)) return;
+      if (!isInitialBlankDocument(changeInfo.url)) {
+        await dispatch({ type: "POPUP_READY", tab_id: tabId, run_id: currentState.run_id });
+      }
+    }
+    const restricted = isRestrictedUrl(nextUrl);
+    if (currentState.status === "waiting_user" &&
+        !matchesActiveGuide(tabId, currentState.run_id) &&
+        !currentState.pending_confirm && !restricted) return;
+    return dispatch({ type: "TAB_NAVIGATED", tab_id: tabId, is_restricted: restricted });
+  });
 });
 
+async function handleGuideSignal(
+  message: Extract<ContentToWorkerMessage, { type: "GUIDE_EVENT" }>,
+  sender: chrome.runtime.MessageSender,
+): Promise<void> {
+  await recoverOnStartup();
+  if (message.event === "acted" && await readFocusedTabId() !== sender.tab?.id) return;
+  if (message.event === "occluded" ||
+      !matchesActiveGuide(sender.tab?.id, message.run_id, message.snapshot_id) ||
+      currentState.tab_id !== sender.tab?.id) return;
+  await dispatch({ type: "USER_ACTED", run_id: message.run_id, snapshot_id: message.snapshot_id });
+}
+
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
-  // Reject privileged Panel->Worker messages sent from a content script or another extension.
-  if (!isTrustedExtensionSender(sender, chrome.runtime.id)) {
-    return false;
-  }
-
   const result = validateMessage(message);
-  if (!result.ok) {
+  if (!result.ok) return false;
+  const msg = result.message;
+
+  // Only the top-frame content script on the bound tab may report a Guide
+  // signal. It never gains access to any of the privileged panel commands.
+  if (msg.type === "GUIDE_EVENT") {
+    if (sender.id === chrome.runtime.id && sender.frameId === 0 && sender.tab?.id !== undefined) {
+      void handleGuideSignal(msg, sender);
+    }
     return false;
   }
-
-  const msg = result.message;
+  if (!isTrustedExtensionSender(sender, chrome.runtime.id)) return false;
 
   if (msg.type === "GET_STATE") {
     void recoverOnStartup().then(() => sendResponse(toPanelMessage(currentState)));

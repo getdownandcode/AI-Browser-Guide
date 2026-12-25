@@ -251,14 +251,7 @@ export function observe(
   const getLabelsByFor = (root: Document | ShadowRoot): Map<string, Element[]> => {
     const cached = labelForCache.get(root);
     if (cached) return cached;
-    const map = new Map<string, Element[]>();
-    for (const label of Array.from(root.querySelectorAll("label[for]"))) {
-      const targetId = label.getAttribute("for");
-      if (!targetId) continue;
-      const list = map.get(targetId);
-      if (list) list.push(label);
-      else map.set(targetId, [label]);
-    }
+    const map = indexLabelsByFor(root);
     labelForCache.set(root, map);
     return map;
   };
@@ -274,15 +267,7 @@ export function observe(
   const sensitiveKindOf = (element: Element): SensitiveKind | null => {
     const cached = sensitivity.get(element);
     if (cached !== undefined) return cached;
-    const sticky = options.stickySensitive?.get(element);
-    if (sticky !== undefined) {
-      sensitivity.set(element, sticky);
-      return sticky;
-    }
-    const kind = classifySensitiveElement(element, getLabelsByFor);
-    if (kind !== null) {
-      options.stickySensitive?.set(element, kind);
-    }
+    const kind = readSensitiveKind(element, options.stickySensitive, getLabelsByFor);
     sensitivity.set(element, kind);
     return kind;
   };
@@ -429,7 +414,7 @@ export function composedParent(element: Element): Element | null {
  * Shared visibility check: hidden/inert subtrees, display:none, own
  * visibility/collapse, zero opacity (including ancestors), and optional layout box.
  */
-function isElementVisible(element: Element, requireLayout = true): boolean {
+export function isElementVisible(element: Element, requireLayout = true): boolean {
   const view = element.ownerDocument?.defaultView;
   if (!view) return false;
   for (let node: Element | null = element; node; node = composedParent(node)) {
@@ -715,6 +700,18 @@ function visibleText(
 
 type LabelForLookup = (root: Document | ShadowRoot) => Map<string, Element[]>;
 
+function indexLabelsByFor(root: Document | ShadowRoot): Map<string, Element[]> {
+  const map = new Map<string, Element[]>();
+  for (const label of Array.from(root.querySelectorAll("label[for]"))) {
+    const targetId = label.getAttribute("for");
+    if (!targetId) continue;
+    const list = map.get(targetId);
+    if (list) list.push(label);
+    else map.set(targetId, [label]);
+  }
+  return map;
+}
+
 function buildPageElement(
   candidate: CandidateMeta,
   id: number,
@@ -933,12 +930,42 @@ function buttonValueOf(element: Element, tag: string, inputType: string | null):
 /** Evaluate label sources in priority order, stopping at the first non-empty match. */
 function firstLabel(
   sources: ReadonlyArray<() => string | null | undefined>,
+  maxLength = MAX_LABEL_LENGTH,
 ): string {
   for (const source of sources) {
     const normalized = normalizeWhitespace(source() ?? "");
-    if (normalized) return truncateText(normalized, MAX_LABEL_LENGTH);
+    if (normalized) return truncateText(normalized, maxLength);
   }
   return "";
+}
+
+// Use the complete label, not the model's 80-character truncation. A button's
+// name or submission value alone is not an accessible label for an icon.
+export function readConfirmLabel(element: Element): string {
+  const tag = element.localName;
+  const inputType = tag === "input" ? inputTypeOf(element) : null;
+  return firstLabel([
+    () => ariaLabelledByText(element),
+    () => element.getAttribute("aria-label"),
+    () => labelTextFor(element, (root) => {
+      const id = element.getAttribute("id");
+      if (!id) return new Map();
+      const labels = Array.from(root.querySelectorAll("label[for]"))
+        .filter((label) => label.getAttribute("for") === id);
+      return new Map([[id, labels]]);
+    }),
+    () => element.getAttribute("placeholder"),
+    () => element.getAttribute("title"),
+    () => visibleText(element, isDescriptorExcluded),
+    () => childImageAlt(element, inputType),
+    // For these input types only, the value ATTRIBUTE renders as the button caption.
+    () => tag === "input" && /^(button|reset|submit)$/.test(inputType ?? "")
+      ? element.getAttribute("value")
+      : "",
+    () => tag === "input" && !BUTTON_INPUT_TYPES.has(inputType ?? "")
+      ? element.getAttribute("name")
+      : "",
+  ], Number.POSITIVE_INFINITY);
 }
 
 function elementBaseLabel(
@@ -1151,6 +1178,19 @@ function classifySensitiveElement(
   );
 }
 
+/** Re-check current control metadata only, and retain any detected sensitivity for this node. */
+export function readSensitiveKind(
+  element: Element,
+  stickySensitive?: StickySensitiveStore,
+  getLabelsByFor: LabelForLookup = indexLabelsByFor,
+): SensitiveKind | null {
+  const sticky = stickySensitive?.get(element);
+  if (sticky !== undefined) return sticky;
+  const kind = classifySensitiveElement(element, getLabelsByFor);
+  if (kind !== null) stickySensitive?.set(element, kind);
+  return kind;
+}
+
 function selectedOptionsOf(element: Element): HTMLOptionElement[] {
   return Array.from((element as HTMLSelectElement).selectedOptions);
 }
@@ -1233,7 +1273,7 @@ function readExpanded(element: Element, tag: string): boolean | null {
   return null;
 }
 
-function readDisabled(element: Element): boolean {
+export function readDisabled(element: Element): boolean {
   const nativeDisabled = (element as HTMLInputElement).disabled;
   if (typeof nativeDisabled === "boolean" && nativeDisabled) return true;
   if (element.hasAttribute("disabled")) return true;
