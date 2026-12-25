@@ -453,7 +453,7 @@ export function validateMessage(value: unknown): MessageValidation {
     case "CHECK_ACTION_SAFETY": {
       const action = value.action;
       if (typeof value.snapshot_id !== "string" || !isRecord(action) ||
-          !isOneOf(action.action, ACTION_TYPES) ||
+          !(action.action === "click" || (action.action === "type" && action.press_enter === true)) ||
           !isNonNegativeInteger(action.element_id) || action.element_id === 0 ||
           (action.press_enter !== undefined && typeof action.press_enter !== "boolean")) {
         return invalid("CHECK_ACTION_SAFETY requires a snapshot and target action");

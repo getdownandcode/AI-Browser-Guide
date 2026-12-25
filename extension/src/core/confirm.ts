@@ -78,3 +78,30 @@ export function isConfirmTargetCurrent<T>(
     live.node === original.node && live.activationNode === original.activationNode && live.form === original.form &&
     isConfirmTargetAvailable(live) && live.fingerprint === requested.fingerprint;
 }
+
+type ConfirmCheckOutcome = "valid" | "stale" | "inactive" | "tab_closed" | "cancelled";
+
+/** Worker-side guard around the asynchronous live check. No Chrome dependency. */
+export async function verifyFocusedConfirm(
+  binding: ConfirmBinding,
+  current: () => boolean,
+  readTab: () => Promise<{ active: boolean; url?: string } | null>,
+  checkTarget: () => Promise<boolean>,
+): Promise<ConfirmCheckOutcome> {
+  if (!current()) return "cancelled";
+  const before = await readTab();
+  if (!current()) return "cancelled";
+  if (!before) return "tab_closed";
+  if (!before.active) return "inactive";
+  if (before.url !== binding.url) return "stale";
+
+  const valid = await checkTarget();
+  if (!current()) return "cancelled";
+
+  // The browser may have changed tabs or navigated while awaiting the script.
+  const after = await readTab();
+  if (!current()) return "cancelled";
+  if (!after) return "tab_closed";
+  if (!after.active) return "inactive";
+  return valid && after.url === binding.url ? "valid" : "stale";
+}

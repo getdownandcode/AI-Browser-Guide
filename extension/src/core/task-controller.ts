@@ -86,7 +86,7 @@ export type TaskEvent =
   | { type: "CONTINUE"; run_id: number }
   | { type: "USER_REPLY"; run_id: number; text: string }
   | { type: "CONFIRM"; run_id: number; decision: "approve" | "reject" }
-  | { type: "CONFIRM_TARGET_CHECKED"; binding: ConfirmBinding; valid: boolean }
+  | { type: "CONFIRM_TARGET_CHECKED"; binding: ConfirmBinding; valid: boolean; tab_active: boolean }
   | { type: "PAUSE" }
   | { type: "RESUME" }
   | { type: "STOP" }
@@ -147,15 +147,18 @@ function noop(state: TaskSessionState): ReduceResult {
   return { nextState: state, effects: [] };
 }
 
-function discardConfirm(state: TaskSessionState): ReduceResult {
+function discardConfirm(state: TaskSessionState, waitForFocus = false): ReduceResult {
   const runId = state.run_id + 1;
-  const message = "The confirmation target changed. Reading the page again.";
+  const message = waitForFocus
+    ? "Confirmation cleared. Waiting for the task tab to become active…"
+    : "The confirmation target changed. Reading the page again.";
   return {
     nextState: {
       ...state,
       status: "running",
       reason: null,
       amber_warning: false,
+      waiting_for_tab_focus: waitForFocus,
       run_id: runId,
       pending_confirm: null,
       pending_action: null,
@@ -167,7 +170,7 @@ function discardConfirm(state: TaskSessionState): ReduceResult {
     },
     effects: [
       { type: "CLEAR_CURSOR" }, { type: "PERSIST" }, { type: "EMIT_STATE" },
-      { type: "REQUEST_STEP", run_id: runId, mode: state.mode },
+      ...(!waitForFocus ? [{ type: "REQUEST_STEP", run_id: runId, mode: state.mode } as const] : []),
     ],
   };
 }
@@ -320,6 +323,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           pending_action: event.action,
           pending_confirm: event.pending_confirm,
           request_id: null,
+          last_error: null,
           ui_log: appendLog(state.ui_log, event.log_entry),
         },
         effects: [
@@ -434,6 +438,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
       if (state.status !== "waiting_user" || state.reason !== "safety" ||
           state.run_id !== event.binding.run_id || !state.pending_confirm ||
           !sameConfirmBinding(state.pending_confirm, event.binding)) return noop(state);
+      if (!event.tab_active) return discardConfirm(state, true);
       if (!event.valid || !state.pending_action) return discardConfirm(state);
       // Ticket 15 validates the exact target but never acts. Future Do-mode code
       // must repeat the live check immediately before any DOM mutation.
@@ -443,6 +448,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           reason: "guide_action",
           pending_confirm: null,
           reject_streak: 0,
+          last_error: null,
           message: "Target verified. This version won’t act on your behalf. Complete the step on the page.",
         },
         effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
@@ -549,6 +555,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
 
     case "TAB_SWITCHED": {
       if (state.tab_id === null) return noop(state);
+      if (state.status === "waiting_user" && state.pending_confirm &&
+          event.active_tab_id !== state.tab_id) return discardConfirm(state, true);
       if (state.status === "waiting_user" && state.reason === "guide_action") {
         const away = event.active_tab_id !== state.tab_id;
         if (away === state.waiting_for_tab_focus) return noop(state);

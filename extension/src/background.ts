@@ -10,7 +10,7 @@ import type {
   WorkerToContentMessage,
   WorkerToPanelMessage,
 } from "./core/messages";
-import { sameConfirmBinding } from "./core/confirm";
+import { sameConfirmBinding, verifyFocusedConfirm } from "./core/confirm";
 import {
   isAction,
   isTrustedExtensionSender,
@@ -283,11 +283,10 @@ async function checkActionSafety(tabId: number, runId: RunId, action: Action) {
 async function verifyConfirmEffect(tabId: number, binding: ConfirmBinding): Promise<void> {
   const current = (): boolean =>
     currentState.tab_id === tabId && currentState.run_id === binding.run_id &&
+    currentState.status === "waiting_user" && currentState.reason === "safety" &&
     currentState.pending_confirm !== null && sameConfirmBinding(currentState.pending_confirm, binding);
-  if (!current()) return;
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!current()) return;
-  const valid = Boolean(tab?.active && tab.url === binding.url && await sendToTabWithTimeout(
+  const readTab = () => chrome.tabs.get(tabId).catch(() => null);
+  const outcome = await verifyFocusedConfirm(binding, current, readTab, () => sendToTabWithTimeout(
     tabId,
     { type: "CHECK_CONFIRM_TARGET", run_id: binding.run_id, binding },
     false,
@@ -296,8 +295,25 @@ async function verifyConfirmEffect(tabId: number, binding: ConfirmBinding): Prom
       return result.ok && result.message.type === "CONFIRM_TARGET_RESULT" && result.message.valid;
     },
   ));
-  if (!current()) return;
-  await dispatch({ type: "CONFIRM_TARGET_CHECKED", binding, valid });
+  if (!current() || outcome === "cancelled") return;
+  if (outcome === "tab_closed") {
+    await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+    return;
+  }
+  await dispatch({
+    type: "CONFIRM_TARGET_CHECKED", binding, valid: outcome === "valid", tab_active: outcome !== "inactive",
+  });
+  if (outcome === "inactive") {
+    // A rapid return to the tab could precede the reducer's wait transition.
+    // Reconcile once so that an already-active resumed tab won't wait forever.
+    const waiting = () => currentState.tab_id === tabId && currentState.run_id === binding.run_id + 1 &&
+      currentState.status === "running" && currentState.waiting_for_tab_focus;
+    if (!waiting()) return;
+    const tab = await readTab();
+    if (!waiting()) return;
+    if (!tab) await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+    else if (tab.active) await dispatch({ type: "TAB_SWITCHED", active_tab_id: tabId });
+  }
 }
 
 /** Wait briefly for a loading navigation instead of asking the outgoing document. */

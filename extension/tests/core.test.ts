@@ -7,6 +7,7 @@ import {
   isConfirmTargetCurrent,
   isSubmitControl,
   requiresConfirm,
+  verifyFocusedConfirm,
 } from "../src/core/confirm.ts";
 import {
   MAX_ALERTS,
@@ -1721,6 +1722,19 @@ test("confirmation replies are scoped and safety messages carry no model values"
   });
   assert.ok(result.ok && result.message.type === "CHECK_ACTION_SAFETY");
   assert.deepEqual(result.message.action, { action: "type", element_id: 2, press_enter: true });
+  for (const action of [
+    { action: "type", element_id: 2 },
+    { action: "type", element_id: 2, press_enter: false },
+    { action: "select", element_id: 2, press_enter: true },
+    { action: "scroll", element_id: 2 },
+    { action: "click", element_id: 0 },
+    { action: "click", element_id: null },
+  ]) assert.equal(validateMessage({
+    type: "CHECK_ACTION_SAFETY", run_id: 7, snapshot_id: "s7", action,
+  }).ok, false);
+  assert.equal(validateMessage({
+    type: "CHECK_ACTION_SAFETY", run_id: 7, snapshot_id: "s7", action: { action: "click", element_id: 2 },
+  }).ok, true);
   const reply = { type: "ACTION_SAFETY_RESULT", run_id: 7, snapshot_id: "s7", status: "confirm", binding, target_label: "Submit" };
   assert.equal(validateMessage(reply).ok, true);
   assert.equal(validateMessage({ ...reply, status: "clear" }).ok, false);
@@ -1730,12 +1744,16 @@ test("confirmation replies are scoped and safety messages carry no model values"
 
 test("Confirm cannot proceed before validation, and a stale result discards and requests a fresh page", () => {
   const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
-  const running = { ...INITIAL_TASK_SESSION, status: "running" as const, run_id: 7, tab_id: 90, mode: "do" as const };
+  const running = {
+    ...INITIAL_TASK_SESSION, status: "running" as const, run_id: 7, tab_id: 90,
+    mode: "do" as const, last_error: "stale_snapshot",
+  };
   const action = { snapshot_id: "s7", action: "click" as const, element_id: 2 };
   const { nextState: waiting } = reduceTask(running, {
     type: "SAFETY_STOP", run_id: 7, step: 2, action,
     pending_confirm: binding, message: "Confirm?", log_entry: "Confirm",
   });
+  assert.equal(waiting.last_error, null, "fresh safety step clears the previous stale error");
   for (const event of [
     { type: "CONTINUE", run_id: 7 }, { type: "USER_ACTED", run_id: 7 },
     { type: "USER_REPLY", run_id: 7, text: "yes" },
@@ -1743,7 +1761,7 @@ test("Confirm cannot proceed before validation, and a stale result discards and 
   const approving = reduceTask(waiting, { type: "CONFIRM", run_id: 7, decision: "approve" });
   assert.equal(approving.nextState, waiting);
   assert.deepEqual(approving.effects, [{ type: "VERIFY_CONFIRM", binding, tab_id: 90 }]);
-  const checked = { type: "CONFIRM_TARGET_CHECKED", binding, valid: true } as const;
+  const checked = { type: "CONFIRM_TARGET_CHECKED", binding, valid: true, tab_active: true } as const;
   assert.deepEqual(reduceTask(waiting, { ...checked, binding: { ...binding, element_id: 3 } }).effects, []);
   const paused = reduceTask(waiting, { type: "PAUSE" }).nextState;
   assert.deepEqual(reduceTask(paused, checked).effects, [], "late check cannot outrun Pause");
@@ -1753,12 +1771,70 @@ test("Confirm cannot proceed before validation, and a stale result discards and 
   assert.equal(stale.nextState.pending_action, null);
   assert.equal(stale.nextState.run_id, 8);
   assert.ok(stale.effects.some((effect) => effect.type === "REQUEST_STEP" && effect.run_id === 8));
-  const verified = reduceTask(waiting, checked);
+  const verified = reduceTask({ ...waiting, last_error: "stale_snapshot" }, checked);
   assert.equal(verified.nextState.status, "waiting_user");
   assert.equal(verified.nextState.reason, "guide_action");
   assert.equal(verified.nextState.pending_confirm, null);
+  assert.equal(verified.nextState.last_error, null);
   assert.match(verified.nextState.message, /Complete the step on the page/);
   assert.deepEqual(reduceTask(verified.nextState, checked).effects, [], "a completed check cannot be replayed");
+});
+
+test("leaving the task tab discards a pending Confirm and re-reads only after focus returns", () => {
+  const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
+  const waiting = {
+    ...INITIAL_TASK_SESSION, status: "waiting_user" as const, reason: "safety" as const, run_id: 7,
+    tab_id: 90, mode: "do" as const, pending_confirm: binding,
+    pending_action: { snapshot_id: "s7", action: "click" as const, element_id: 2 },
+  };
+  const checked = { type: "CONFIRM_TARGET_CHECKED", binding, valid: true, tab_active: true } as const;
+  for (const event of [
+    { type: "TAB_SWITCHED", active_tab_id: 91 },
+    { ...checked, tab_active: false },
+  ] as const) {
+    const unfocused = reduceTask(waiting, event);
+    assert.equal(unfocused.nextState.run_id, 8);
+    assert.equal(unfocused.nextState.status, "running");
+    assert.equal(unfocused.nextState.waiting_for_tab_focus, true);
+    assert.equal(unfocused.nextState.pending_confirm, null);
+    assert.equal(unfocused.nextState.pending_action, null);
+    assert.equal(unfocused.effects.some((effect) => effect.type === "REQUEST_STEP"), false);
+    assert.deepEqual(reduceTask(unfocused.nextState, checked).effects, [], "late approval is dropped");
+    assert.deepEqual(reduceTask(unfocused.nextState, { type: "TAB_SWITCHED", active_tab_id: 92 }).effects, []);
+    const focused = reduceTask(unfocused.nextState, { type: "TAB_SWITCHED", active_tab_id: 90 });
+    assert.equal(focused.nextState.run_id, 9);
+    assert.equal(focused.nextState.waiting_for_tab_focus, false);
+    assert.ok(focused.effects.some((effect) => effect.type === "REQUEST_STEP" && effect.run_id === 9));
+  }
+});
+
+test("worker confirmation checks tab focus and URL after awaiting the live target reply", async () => {
+  const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
+  let tab: { active: boolean; url: string } | null = { active: true, url: binding.url };
+  let current = true;
+  let reads = 0;
+  let checks = 0;
+  const readTab = async () => { reads += 1; return tab; };
+  const verify = (change: () => void = () => {}) => verifyFocusedConfirm(binding, () => current, readTab, async () => {
+    checks += 1;
+    await Promise.resolve();
+    change();
+    return true;
+  });
+  assert.equal(await verify(), "valid");
+  assert.equal(reads, 2);
+  assert.equal(checks, 1);
+  assert.equal(await verify(() => { tab = { ...tab!, active: false }; }), "inactive");
+  assert.equal(reads, 4, "the worker rechecks focus after a successful target check");
+  assert.equal(await verify(), "inactive");
+  assert.equal(checks, 2, "never ask an inactive tab to confirm");
+  tab = { active: true, url: binding.url };
+  assert.equal(await verify(() => { current = false; }), "cancelled");
+  assert.equal(reads, 6, "cancelled check drops the result before another await");
+  current = true;
+  assert.equal(await verify(() => { tab = { active: true, url: binding.url + "#new" }; }), "stale");
+  tab = { active: true, url: binding.url };
+  assert.equal(await verify(() => { tab = null; }), "tab_closed");
 });
 
 test("Stop race aborts in-flight fetch, drops late response, and emits no cursor effect", async () => {
