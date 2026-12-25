@@ -30,10 +30,13 @@ from app.prompt import (
 )
 from app.providers import (
     FallbackLLMRouter,
+    GeminiProvider,
+    GroqProvider,
     OpenRouterProvider,
     ProviderRateLimitError,
     RateLimitExhaustedError,
     _parse_retry_after,
+    build_provider_router,
     parse_fallback_chain,
 )
 
@@ -719,3 +722,144 @@ def test_fallback_router_account_vs_upstream_429_blank_keys_and_retry_after(
         "openrouter:nvidia/nemotron-3.5-super-vl:free",
         "openrouter:nvidia/nemotron-3.5-super-vl:free",
     ]
+
+
+def test_groq_gemini_adapters_factory_and_cross_provider_fallback() -> None:
+    page = PageState.model_validate(_sample_page())
+    action_json = json.dumps(
+        {
+            "snapshot_id": "s1",
+            "action": "click",
+            "element_id": 1,
+            "value": None,
+            "reason": "Click From",
+            "risk": "low",
+            "risk_reasons": [],
+            "expected": None,
+            "clear_first": False,
+            "press_enter": False,
+            "direction": None,
+            "message": None,
+        }
+    )
+
+    # 1. Groq strict json_schema for gpt-oss-120b vs json_object for qwen3.8-27b.
+    groq_payloads: list[dict[str, object]] = []
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        groq_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": action_json}}],
+                "usage": {"prompt_tokens": 90, "completion_tokens": 20},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(groq_handler)) as groq_client:
+        raw, usage = GroqProvider("groq-key", "openai/gpt-oss-120b", client=groq_client).decide(
+            "Goal", page, [], None, []
+        )
+        assert json.loads(raw)["action"] == "click"
+        assert usage.model_used == "groq:openai/gpt-oss-120b"
+        GroqProvider("groq-key", "qwen/qwen3.8-27b", client=groq_client).decide(
+            "Goal", page, [], None, []
+        )
+
+    assert groq_payloads[0]["response_format"]["type"] == "json_schema"
+    assert groq_payloads[0]["response_format"]["json_schema"]["strict"] is True
+    assert "provider" not in groq_payloads[0]
+    assert groq_payloads[1]["response_format"] == {"type": "json_object"}
+
+    # 2. Gemini Interactions API call shape (store=False, thinking_level, flat schema) & 429 Retry-After.
+    gemini_calls: list[dict[str, object]] = []
+
+    class _FakeInteractions:
+        def __init__(self, fail_429: bool = False) -> None:
+            self._fail_429 = fail_429
+
+        def create(self, **kwargs):
+            gemini_calls.append(kwargs)
+            if self._fail_429:
+                err = RuntimeError("quota exceeded")
+                err.code = 429  # type: ignore[attr-defined]
+                err.response = type("_R", (), {"headers": {"Retry-After": "18"}})()  # type: ignore[attr-defined]
+                raise err
+            usage_obj = type("_U", (), {"total_input_tokens": 80, "total_output_tokens": 15})()
+            return type("_I", (), {"output_text": action_json, "usage": usage_obj})()
+
+    fake_genai_ok = type("_Client", (), {"interactions": _FakeInteractions()})()
+    gem_raw, gem_usage = GeminiProvider("gem-key", "gemini-helium", client=fake_genai_ok).decide(
+        "Goal", page, [], None, []
+    )
+    assert json.loads(gem_raw)["action"] == "click"
+    assert gem_usage.model_used == "gemini:gemini-helium"
+    assert gem_usage.input_tokens == 80 and gem_usage.output_tokens == 15
+    assert gemini_calls[0]["store"] is False
+    assert gemini_calls[0]["generation_config"] == {"thinking_level": "low"}
+    assert gemini_calls[0]["response_format"]["mime_type"] == "application/json"
+    assert gemini_calls[0]["response_format"]["schema"] == STRICT_FLAT_ACTION_JSON_SCHEMA
+
+    fake_genai_429 = type("_Client", (), {"interactions": _FakeInteractions(fail_429=True)})()
+    with pytest.raises(ProviderRateLimitError) as gem_exc:
+        GeminiProvider("gem-key", "gemini-4-hydrogen", client=fake_genai_429).decide(
+            "Goal", page, [], None, []
+        )
+    assert gem_exc.value.status_code == 429
+    assert gem_exc.value.retry_after_seconds == 18
+
+    # 3. Full cross-provider fallback order:
+    #    OpenRouter account-429 -> skips remaining openrouter:* -> Groq gpt-oss-120b -> Groq qwen3.8-27b -> Gemini.
+    call_order: list[str] = []
+
+    def full_factory(provider: str, model: str):
+        class _ChainStub:
+            def decide(self, *args, **kwargs):
+                call_order.append(f"{provider}:{model}")
+                if provider == "openrouter":
+                    raise ProviderRateLimitError("openrouter", model, 429, account_level=True, retry_after_seconds=30)
+                if provider == "groq":
+                    raise ProviderRateLimitError("groq", model, 429, account_level=False, retry_after_seconds=12)
+                return action_json, Usage(model_used=f"{provider}:{model}", input_tokens=50, output_tokens=10)
+        return _ChainStub()
+
+    chain_router = FallbackLLMRouter(
+        primary=("openrouter", "nvidia/nemotron-3.5-super-vl:free"),
+        fallbacks=[
+            ("openrouter", "z-ai/glm-5.3:free"),
+            ("groq", "openai/gpt-oss-120b"),
+            ("groq", "qwen/qwen3.8-27b"),
+            ("gemini", "gemini-4-hydrogen"),
+        ],
+        provider_factory=full_factory,
+    )
+    _, chain_usage = chain_router.decide("Goal", page, [], None, [])
+    assert chain_usage.model_used == "gemini:gemini-4-hydrogen"
+    assert call_order == [
+        "openrouter:nvidia/nemotron-3.5-super-vl:free",
+        "groq:openai/gpt-oss-120b",
+        "groq:qwen/qwen3.8-27b",
+        "gemini:gemini-4-hydrogen",
+    ]
+
+    # 4. Factory builds all 4 providers cleanly from Settings and rejects unknown provider / missing key.
+    base = {"database_url": "postgresql://x", "extension_origin": EXT_ORIGIN}
+    assert isinstance(build_provider_router(Settings(**base, llm_provider="fake")), FakeLLMProvider)
+    assert isinstance(
+        build_provider_router(Settings(**base, llm_provider="openrouter", llm_model="m", openrouter_api_key="k")),
+        FallbackLLMRouter,
+    )
+    assert isinstance(
+        build_provider_router(Settings(**base, llm_provider="groq", llm_model="m", groq_api_key="k")),
+        FallbackLLMRouter,
+    )
+    assert isinstance(
+        build_provider_router(Settings(**base, llm_provider="gemini", llm_model="m", gemini_api_key="k")),
+        FallbackLLMRouter,
+    )
+    with pytest.raises(ValueError, match="Unknown LLM_PROVIDER"):
+        build_provider_router(Settings(**base, llm_provider="anthropic"))
+    with pytest.raises(RuntimeError, match="GROQ_API_KEY is required"):
+        build_provider_router(Settings(**base, llm_provider="groq", groq_api_key=""))
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY is required"):
+        build_provider_router(Settings(**base, llm_provider="gemini", gemini_api_key=""))
