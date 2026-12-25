@@ -29,6 +29,7 @@ import {
 
 // Match docs/edges.md silence threshold so a native alert/confirm cannot hang forever.
 const PING_TIMEOUT_MS = 10_000;
+const NAVIGATION_WAIT_MS = 5_000;
 const BACKEND_URL = "http://127.0.0.1:8000";
 const SESSION_STATE_KEY = "task_session_state";
 const AMBER_WARNING = "This may submit or pay. Check first.";
@@ -39,6 +40,8 @@ type StateUpdatedMessage = Extract<WorkerToPanelMessage, { type: "STATE_UPDATED"
 // Service worker is the sole writer of storage.session; mirrors current run state in memory.
 let currentState: TaskSessionState = INITIAL_TASK_SESSION;
 let activeFetchAbort: AbortController | null = null;
+// Only a genuine Guide step accepts page signals; GUIDE also renders Do warnings.
+let activeGuide: { runId: RunId; tabId: number; snapshotId: string } | null = null;
 let loadedFromSession = false;
 let startupRecoveryPromise: Promise<void> | null = null;
 
@@ -59,7 +62,7 @@ async function recoverOnStartup(): Promise<void> {
         const { nextState, effects } = reduceTask(currentState, { type: "WORKER_RESTART" });
         currentState = nextState;
         for (const effect of effects) {
-          await runEffect(effect);
+          await runEffect(effect, nextState.run_id);
         }
       }
     })();
@@ -111,10 +114,10 @@ function abortInFlightFetch(): void {
   activeFetchAbort = null;
 }
 
-async function sendClearCursor(tabId: number | null, runId: RunId): Promise<void> {
+function sendClearCursor(tabId: number | null, runId: RunId): void {
   if (tabId === null) return;
   const message: WorkerToContentMessage = { type: "CLEAR_CURSOR", run_id: runId };
-  await chrome.tabs.sendMessage(tabId, message).catch(() => {});
+  void chrome.tabs.sendMessage(tabId, message, { frameId: 0 }).catch(() => {});
 }
 
 async function sendEndTask(
@@ -139,18 +142,21 @@ async function dispatch(event: TaskEvent): Promise<StateUpdatedMessage> {
   currentState = nextState;
 
   for (const effect of effects) {
-    await runEffect(effect);
+    await runEffect(effect, nextState.run_id);
   }
   return toPanelMessage(currentState);
 }
 
-async function runEffect(effect: TaskEffect): Promise<void> {
+async function runEffect(effect: TaskEffect, transitionRunId: RunId): Promise<void> {
   switch (effect.type) {
     case "ABORT_FETCH":
       abortInFlightFetch();
       return;
     case "CLEAR_CURSOR":
-      await sendClearCursor(effect.tab_id ?? currentState.tab_id, currentState.run_id);
+      if (effect.tab_id !== undefined || currentState.run_id === transitionRunId) {
+        sendClearCursor(effect.tab_id !== undefined ? effect.tab_id : currentState.tab_id,
+          effect.run_id ?? transitionRunId);
+      }
       return;
     case "REINJECT_AND_READ":
       await handleReinjectAndReadEffect(effect.run_id, effect.tab_id);
@@ -222,7 +228,7 @@ async function sendToTabWithTimeout<T>(
 
   try {
     const request = chrome.tabs
-      .sendMessage(tabId, message)
+      .sendMessage(tabId, message, { frameId: 0 })
       .then(mapResponse)
       .catch(() => mapResponse(undefined));
     return await Promise.race([request, timeoutPromise]);
@@ -251,7 +257,8 @@ async function observeTab(
   };
   return sendToTabWithTimeout<PageState | null>(tabId, message, null, (response) => {
     const validated = validateMessageForRun(response, runId);
-    if (!validated.ok || validated.message.type !== "PAGE_STATE") return null;
+    if (!validated.ok || validated.message.type !== "PAGE_STATE" ||
+        validated.message.page_state.snapshot_id !== snapshotId) return null;
     return validated.message.page_state;
   });
 }
@@ -291,6 +298,42 @@ async function verifyConfirmEffect(tabId: number, binding: ConfirmBinding): Prom
   ));
   if (!current()) return;
   await dispatch({ type: "CONFIRM_TARGET_CHECKED", binding, valid });
+}
+
+/** Wait briefly for a loading navigation instead of asking the outgoing document. */
+function waitForTabLoad(tab: chrome.tabs.Tab): Promise<chrome.tabs.Tab | null> {
+  const tabId = tab.id;
+  if (tabId === undefined || (tab.status !== "loading" && !tab.pendingUrl)) {
+    return Promise.resolve(tab);
+  }
+  return new Promise((resolve) => {
+    const finish = (fresh: chrome.tabs.Tab | null): void => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      resolve(fresh);
+    };
+    const onUpdated = (id: number, change: chrome.tabs.OnUpdatedInfo, fresh: chrome.tabs.Tab): void => {
+      if (id === tabId && change.status === "complete") finish(fresh);
+    };
+    const onRemoved = (id: number): void => {
+      if (id === tabId) finish(null);
+    };
+    const timer = setTimeout(() => {
+      void chrome.tabs.get(tabId).then(finish, () => finish(null));
+    }, NAVIGATION_WAIT_MS);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    // The tab may have finished before the listeners were registered.
+    void chrome.tabs.get(tabId).then((fresh) => {
+      if (fresh.status !== "loading" && !fresh.pendingUrl) finish(fresh);
+    }, () => finish(null));
+  });
+}
+
+function matchesActiveGuide(tabId: number | undefined, runId: RunId, snapshotId?: string): boolean {
+  return activeGuide?.tabId === tabId && activeGuide?.runId === runId &&
+    (snapshotId === undefined || activeGuide?.snapshotId === snapshotId);
 }
 
 function formatStepEntry(step: number, action: Action, page: PageState): string {
@@ -401,22 +444,36 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   const taskId = currentState.task_id;
   if (tabId === null || taskId === null || isRunStale(runId)) return;
 
-  let tab: chrome.tabs.Tab;
-  try {
-    tab = await chrome.tabs.get(tabId);
-  } catch {
-    await failRun(runId, "tab_closed", "tab_closed", "Task tab was closed.", "Task tab was closed.");
-    return;
-  }
-  if (isRunStale(runId)) return;
-  if (isRestrictedUrl(tab.url)) {
-    await dispatch({ type: "RESTRICTED_PAGE", run_id: runId });
-    return;
-  }
-
   const snapshotId = `s-${runId}-${currentState.step + 1}`;
-  const pageState = await observeTab(tabId, runId, snapshotId);
-  if (isRunStale(runId)) return;
+  let pageState: PageState | null = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const fetched = await chrome.tabs.get(tabId).catch(() => null);
+    if (isRunStale(runId)) return;
+    const tab = fetched ? await waitForTabLoad(fetched) : null;
+    if (isRunStale(runId)) return;
+    if (!tab) {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      return;
+    }
+    if (!tab.active) {
+      await dispatch({ type: "TAB_SWITCHED", active_tab_id: -1 });
+      return;
+    }
+    if (isRestrictedUrl(tab.url)) {
+      await dispatch({ type: "RESTRICTED_PAGE", run_id: runId });
+      return;
+    }
+    // Full navigation can invalidate a message in flight. Reconnect once to
+    // the replacement document and re-read rather than failing immediately.
+    if (attempt > 0) {
+      const result = await pingTab(tab, runId);
+      if (isRunStale(runId)) return;
+      if (result !== "connected") break;
+    }
+    pageState = await observeTab(tabId, runId, snapshotId);
+    if (isRunStale(runId)) return;
+    if (pageState) break;
+  }
   if (!pageState) {
     await failRun(runId, "not_found", null, "Could not read interactive elements from this page.", "Failed: could not read page");
     return;
@@ -538,6 +595,10 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     });
     return;
   }
+  const guideTarget = pageState.elements.find((element) => element.id === action.element_id);
+  activeGuide = mode === "guide" && guideTarget?.sensitive == null && guideTarget?.input_type !== "file"
+    ? { runId, tabId, snapshotId }
+    : null;
   await dispatch({
     type: "GUIDE_STEP",
     run_id: runId,
@@ -558,8 +619,8 @@ async function handleShowGuideEffect(
   if (
     tabId === null ||
     currentState.run_id !== runId ||
-    action.element_id === undefined ||
-    action.element_id === null
+    currentState.status !== "waiting_user" ||
+    currentState.pending_action?.snapshot_id !== action.snapshot_id
   ) {
     return;
   }
@@ -575,7 +636,8 @@ async function handleShowGuideEffect(
     return (
       validated.ok &&
       validated.message.type === "GUIDE_EVENT" &&
-      validated.message.event === "occluded"
+      validated.message.event === "occluded" &&
+      validated.message.snapshot_id === action.snapshot_id
     );
   });
   if (occluded && currentState.run_id === runId && currentState.status === "waiting_user") {
@@ -588,7 +650,8 @@ async function handleReinjectAndReadEffect(runId: number, tabId: number): Promis
   try {
     tab = await chrome.tabs.get(tabId);
   } catch {
-    await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+    // Startup recovery must finish before a dispatched event can run.
+    void dispatch({ type: "TAB_CLOSED", tab_id: tabId });
     return;
   }
   if (currentState.run_id !== runId || currentState.status !== "waiting_user") return;
@@ -651,29 +714,46 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  const nextUrl = changeInfo.url ?? (changeInfo.status === "loading" ? tab.url : undefined);
+  if (changeInfo.url === undefined && changeInfo.status !== "loading") return;
+  const nextUrl = changeInfo.url ?? tab.pendingUrl ?? tab.url;
   if (!nextUrl) return;
-  void recoverOnStartup().then(() =>
-    dispatch({
-      type: "TAB_NAVIGATED",
-      tab_id: tabId,
-      is_restricted: isRestrictedUrl(nextUrl),
-    }),
-  );
+  void recoverOnStartup().then(() => {
+    // A just-opened popup can still show its temporary blank document.
+    if (changeInfo.url === undefined && !tab.pendingUrl && nextUrl === "about:blank") return;
+    const restricted = isRestrictedUrl(nextUrl);
+    if (currentState.status === "waiting_user" &&
+        !matchesActiveGuide(tabId, currentState.run_id) &&
+        !currentState.pending_confirm && !restricted) return;
+    return dispatch({ type: "TAB_NAVIGATED", tab_id: tabId, is_restricted: restricted });
+  });
 });
 
+async function handleGuideSignal(
+  message: Extract<ContentToWorkerMessage, { type: "GUIDE_EVENT" }>,
+  sender: chrome.runtime.MessageSender,
+): Promise<void> {
+  await recoverOnStartup();
+  if (message.event === "occluded" ||
+      !matchesActiveGuide(sender.tab?.id, message.run_id, message.snapshot_id) ||
+      currentState.tab_id !== sender.tab?.id ||
+      (message.event === "acted" && sender.tab?.active === false)) return;
+  await dispatch({ type: "USER_ACTED", run_id: message.run_id, snapshot_id: message.snapshot_id });
+}
+
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
-  // Reject privileged Panel->Worker messages sent from a content script or another extension.
-  if (!isTrustedExtensionSender(sender, chrome.runtime.id)) {
-    return false;
-  }
-
   const result = validateMessage(message);
-  if (!result.ok) {
+  if (!result.ok) return false;
+  const msg = result.message;
+
+  // Only the top-frame content script on the bound tab may report a Guide
+  // signal. It never gains access to any of the privileged panel commands.
+  if (msg.type === "GUIDE_EVENT") {
+    if (sender.id === chrome.runtime.id && sender.frameId === 0 && sender.tab?.id !== undefined) {
+      void handleGuideSignal(msg, sender);
+    }
     return false;
   }
-
-  const msg = result.message;
+  if (!isTrustedExtensionSender(sender, chrome.runtime.id)) return false;
 
   if (msg.type === "GET_STATE") {
     void recoverOnStartup().then(() => sendResponse(toPanelMessage(currentState)));

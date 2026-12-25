@@ -4,6 +4,7 @@ import { isConfirmTargetAvailable, isConfirmTargetCurrent } from "./core/confirm
 import { observe, type ObserveResult } from "./core/page-observer";
 import { describeConfirmTarget } from "./content-confirm";
 import { clearCursor, showCursor } from "./content-cursor";
+import { isUnwatchableGuideTarget, waitForDomQuiet, watchGuideSignal } from "./content-guide";
 import { highlightObservedElements } from "./content-highlights";
 
 declare global {
@@ -29,6 +30,18 @@ if (!window.__aiBrowserGuideContentLoaded) {
   // Monotonic watermark: older delayed GUIDE messages can never overwrite or clear a newer run.
   let latestRunId = -1;
   let activeRunId: number | null = null;
+  let activeObservation: AbortController | null = null;
+  let activeSignal: AbortController | null = null;
+  const stopGuide = (): void => {
+    activeSignal?.abort();
+    activeSignal = null;
+    activeRunId = null;
+    clearCursor();
+  };
+  window.addEventListener("pagehide", () => {
+    stopGuide();
+    activeObservation?.abort();
+  });
   // WeakMap keeps marked nodes sticky across show-password toggles without leaking detached nodes.
   const stickySensitive = new WeakMap<Element, SensitiveKind>();
 
@@ -60,7 +73,14 @@ if (!window.__aiBrowserGuideContentLoaded) {
     }
 
     if (result.message.type === "OBSERVE") {
-      if (result.message.run_id < latestRunId) return false;
+      const { run_id, snapshot_id } = result.message;
+      if (run_id < latestRunId) return false;
+      latestRunId = run_id;
+      confirmation = null;
+      stopGuide();
+      activeObservation?.abort();
+      const controller = new AbortController();
+      activeObservation = controller;
       if (activeSnapshot && result.message.sticky_sensitive_ids.length > 0) {
         const sensitiveById = new Map<number, SensitiveKind | null>(
           activeSnapshot.pageState.elements.map((item) => [item.id, item.sensitive]),
@@ -72,22 +92,25 @@ if (!window.__aiBrowserGuideContentLoaded) {
           }
         }
       }
-      const observed = observe(document, {
-        snapshotId: result.message.snapshot_id,
-        stickySensitive,
+      void waitForDomQuiet(controller.signal).then((settled) => {
+        if (!settled || controller.signal.aborted || run_id !== latestRunId) {
+          sendResponse(undefined);
+          return;
+        }
+        activeSnapshot = observe(document, { snapshotId: snapshot_id, stickySensitive });
+        observationRunId = run_id;
+        observationUrl = location.href;
+        const pageStateMessage: ContentToWorkerMessage = {
+          type: "PAGE_STATE",
+          run_id,
+          page_state: activeSnapshot.pageState,
+          redaction_notes: activeSnapshot.redactions,
+        };
+        sendResponse(pageStateMessage);
+      }).catch(() => sendResponse(undefined)).finally(() => {
+        if (activeObservation === controller) activeObservation = null;
       });
-      activeSnapshot = observed;
-      latestRunId = result.message.run_id;
-      observationRunId = latestRunId;
-      observationUrl = location.href;
-      confirmation = null;
-      const pageStateMessage: ContentToWorkerMessage = {
-        type: "PAGE_STATE",
-        run_id: result.message.run_id,
-        page_state: activeSnapshot.pageState,
-        redaction_notes: activeSnapshot.redactions,
-      };
-      sendResponse(pageStateMessage);
+      return true;
     }
 
     if (result.message.type === "TEST_OBSERVE") {
@@ -155,26 +178,31 @@ if (!window.__aiBrowserGuideContentLoaded) {
 
     if (result.message.type === "GUIDE") {
       const { run_id, snapshot_id, action, amber_warning } = result.message;
-      // Reject stale run_id and stale snapshot_id before mutating the cursor.
       if (
-        run_id < latestRunId ||
-        !activeSnapshot ||
+        run_id !== latestRunId || run_id !== observationRunId || activeRunId === run_id ||
+        !activeSnapshot || action.snapshot_id !== snapshot_id ||
         activeSnapshot.pageState.snapshot_id !== snapshot_id
       ) {
         return false;
       }
-      if (action.element_id === undefined || action.element_id === null) {
-        latestRunId = run_id;
-        activeRunId = run_id;
-        clearCursor();
-        return false;
-      }
-      const target = resolveTarget(action.element_id);
-      if (!target) {
-        return false;
-      }
-      latestRunId = run_id;
+
+      const id = action.element_id;
+      const target = id == null ? null : resolveTarget(id);
+      const listed = activeSnapshot.pageState.elements.find((element) => element.id === id);
+      const report = (event: "acted" | "url_changed"): void => {
+        const message: ContentToWorkerMessage = { type: "GUIDE_EVENT", run_id, snapshot_id, event };
+        void chrome.runtime.sendMessage(message).catch(() => {});
+      };
       activeRunId = run_id;
+      const protectedTarget = listed?.sensitive != null || listed?.input_type === "file" ||
+        (target !== null && (stickySensitive.has(target) || isUnwatchableGuideTarget(target)));
+      if (!protectedTarget && observationUrl !== location.href) {
+        report("url_changed");
+        return false;
+      }
+      if (!protectedTarget) activeSignal = watchGuideSignal(target, observationUrl, report);
+      if (!target || observationUrl !== location.href) return false;
+
       void showCursor({
         target,
         tone: amber_warning ? "amber" : "guide",
@@ -203,9 +231,10 @@ if (!window.__aiBrowserGuideContentLoaded) {
     if (result.message.type === "CLEAR_CURSOR") {
       if (result.message.run_id >= latestRunId) {
         latestRunId = result.message.run_id;
-        activeRunId = null;
+        observationRunId = -1;
         confirmation = null;
-        clearCursor();
+        activeObservation?.abort();
+        stopGuide();
       }
       return false;
     }

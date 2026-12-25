@@ -29,6 +29,8 @@ interface ObserveOutcome {
 interface TaskSnapshot {
   run_id: number;
   status: TaskStatus;
+  reason: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>["reason"];
+  guide_warning: boolean;
   message: string | null;
   pending_confirm: ConfirmBinding | null;
   ui_log: string[];
@@ -38,6 +40,8 @@ interface TaskSnapshot {
 const INITIAL_TASK: TaskSnapshot = {
   run_id: 0,
   status: "idle",
+  reason: null,
+  guide_warning: false,
   message: null,
   pending_confirm: null,
   ui_log: [],
@@ -50,6 +54,8 @@ function toTaskSnapshot(
   return {
     run_id: msg.run_id,
     status: msg.status,
+    reason: msg.reason,
+    guide_warning: msg.reason === "guide_action" && msg.amber_warning,
     message: msg.message,
     pending_confirm: msg.pending_confirm,
     ui_log: msg.ui_log,
@@ -165,7 +171,7 @@ export function App() {
     taskState.status === "paused";
 
   async function sendControl(
-    message: Extract<PanelToWorkerMessage, { type: "PAUSE" | "RESUME" | "STOP" }>,
+    message: Extract<PanelToWorkerMessage, { type: "PAUSE" | "RESUME" | "STOP" | "CONTINUE" }>,
   ) {
     const response = await sendTaskCommand(message);
     if (response) applyStateUpdate(response);
@@ -353,7 +359,24 @@ export function App() {
                   {entry}
                 </p>
               ))}
-                {taskState.message && <p className="step-log__entry">{taskState.message}</p>}
+                {taskState.message && (
+                  <p className={taskState.guide_warning
+                    ? "step-log__entry step-log__warning" : "step-log__entry"}>
+                    {taskState.message}
+                  </p>
+                )}
+                {taskState.status === "waiting_user" && !taskState.pending_confirm &&
+                  (taskState.reason === "guide_action" || taskState.reason === "safety") && (
+                    <div className="task-buttons">
+                      <button
+                        type="button"
+                        className="control-button"
+                        onClick={() => void sendControl({ type: "CONTINUE", run_id: taskState.run_id })}
+                      >
+                        Continue
+                      </button>
+                    </div>
+                  )}
                 {taskState.pending_confirm && (
                   <div className="task-buttons">
                     <button

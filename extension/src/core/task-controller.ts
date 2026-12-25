@@ -43,7 +43,7 @@ export type TaskEffect =
   | { type: "PERSIST" }
   | { type: "EMIT_STATE" }
   | { type: "ABORT_FETCH" }
-  | { type: "CLEAR_CURSOR"; tab_id?: number | null }
+  | { type: "CLEAR_CURSOR"; tab_id?: number | null; run_id?: number }
   | { type: "REINJECT_AND_READ"; run_id: number; tab_id: number }
   | { type: "CREATE_TASK"; run_id: number; goal: string; mode: Mode }
   | { type: "REQUEST_STEP"; run_id: number; mode: Mode }
@@ -82,7 +82,7 @@ export type TaskEvent =
       pending_confirm: ConfirmBinding | null;
       log_entry: string;
     }
-  | { type: "USER_ACTED"; run_id: number }
+  | { type: "USER_ACTED"; run_id: number; snapshot_id: string }
   | { type: "CONTINUE"; run_id: number }
   | { type: "USER_REPLY"; run_id: number; text: string }
   | { type: "CONFIRM"; run_id: number; decision: "approve" | "reject" }
@@ -253,14 +253,14 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           ui_log: appendLog(state.ui_log, event.log_entry),
         },
         effects: [
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
           {
             type: "SHOW_GUIDE",
             run_id: state.run_id,
             action: event.action,
             amber_warning: event.amber_warning,
           },
-          { type: "PERSIST" },
-          { type: "EMIT_STATE" },
         ],
       };
     }
@@ -272,7 +272,9 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           ...state,
           amber_warning: true,
           last_error: "occluded",
-          message: "Target element is covered by another element.",
+          message: state.amber_warning && state.message
+            ? state.message
+            : "Target element is covered by another element.",
           ui_log: appendLog(state.ui_log, "Target element is occluded"),
         },
         effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
@@ -333,6 +335,10 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
     case "USER_REPLY": {
       if (state.status !== "waiting_user" || event.run_id !== state.run_id) return noop(state);
       if (state.pending_confirm) return noop(state);
+      if (event.type === "USER_ACTED" && (state.reason !== "guide_action" ||
+          state.waiting_for_tab_focus || state.pending_action?.snapshot_id !== event.snapshot_id)) {
+        return noop(state);
+      }
       const nextRunId = state.run_id + 1;
       const logEntry =
         event.type === "USER_REPLY" ? `Reply: ${event.text}` : undefined;
@@ -344,15 +350,23 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           pause_reason: null,
           amber_warning: false,
           pending_confirm: null,
+          pending_action: null,
           request_id: null,
+          last_error: null,
+          message: state.waiting_for_tab_focus
+            ? "Waiting for the task tab to become active…"
+            : "Reading page…",
           reject_streak: 0,
           run_id: nextRunId,
           ui_log: logEntry ? appendLog(state.ui_log, logEntry) : state.ui_log,
         },
         effects: [
+          { type: "CLEAR_CURSOR", tab_id: state.tab_id, run_id: state.run_id },
           { type: "PERSIST" },
           { type: "EMIT_STATE" },
-          { type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode },
+          ...(state.waiting_for_tab_focus ? [] : [
+            { type: "REQUEST_STEP" as const, run_id: nextRunId, mode: state.mode },
+          ]),
         ],
       };
     }
@@ -534,7 +548,16 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
     }
 
     case "TAB_SWITCHED": {
-      if (state.status !== "running" || state.tab_id === null) return noop(state);
+      if (state.tab_id === null) return noop(state);
+      if (state.status === "waiting_user" && state.reason === "guide_action") {
+        const away = event.active_tab_id !== state.tab_id;
+        if (away === state.waiting_for_tab_focus) return noop(state);
+        return {
+          nextState: { ...state, waiting_for_tab_focus: away },
+          effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
+        };
+      }
+      if (state.status !== "running") return noop(state);
       if (event.active_tab_id !== state.tab_id) {
         if (state.waiting_for_tab_focus) return noop(state);
         const nextRunId = state.run_id + 1;
@@ -546,7 +569,12 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
             run_id: nextRunId,
             message: "Waiting for the task tab to become active…",
           },
-          effects: [{ type: "ABORT_FETCH" }, { type: "PERSIST" }, { type: "EMIT_STATE" }],
+          effects: [
+            { type: "ABORT_FETCH" },
+            { type: "CLEAR_CURSOR", tab_id: state.tab_id, run_id: state.run_id },
+            { type: "PERSIST" },
+            { type: "EMIT_STATE" },
+          ],
         };
       }
       if (!state.waiting_for_tab_focus) return noop(state);
@@ -585,18 +613,23 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
         };
       }
       const nextRunId = state.run_id + 1;
+      const replanGuide = state.status === "waiting_user" && state.reason === "guide_action";
       const oldTabId = state.tab_id;
       const effects: TaskEffect[] = [{ type: "CLEAR_CURSOR", tab_id: oldTabId }];
       if (state.status === "running") {
         effects.unshift({ type: "ABORT_FETCH" });
       }
       effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
-      if (state.status === "running") {
+      if (state.status === "running" || replanGuide) {
         effects.push({ type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode });
       }
       return {
         nextState: {
           ...state,
+          ...(replanGuide ? {
+            status: "running" as const, reason: null, amber_warning: false,
+            pending_action: null, last_error: null, message: "Reading page…",
+          } : {}),
           tab_id: event.tab_id,
           tab_stack: [...state.tab_stack, oldTabId],
           waiting_for_tab_focus: false,
@@ -636,17 +669,22 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           };
         }
         const nextRunId = state.run_id + 1;
+        const replanGuide = state.status === "waiting_user" && state.reason === "guide_action";
         const effects: TaskEffect[] = [];
         if (state.status === "running") {
           effects.push({ type: "ABORT_FETCH" });
         }
         effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
-        if (state.status === "running") {
+        if (state.status === "running" || replanGuide) {
           effects.push({ type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode });
         }
         return {
           nextState: {
             ...state,
+            ...(replanGuide ? {
+              status: "running" as const, reason: null, amber_warning: false,
+              pending_action: null, last_error: null, message: "Reading page…",
+            } : {}),
             tab_id: openerTabId,
             tab_stack: remainingStack,
             waiting_for_tab_focus: false,
@@ -691,14 +729,42 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
     }
 
     case "TAB_NAVIGATED": {
-      if (state.status !== "running" || event.tab_id !== state.tab_id || !event.is_restricted) {
-        return noop(state);
+      if (event.tab_id !== state.tab_id ||
+          (state.status !== "running" && state.status !== "waiting_user")) return noop(state);
+      if (event.is_restricted) {
+        return reduceTask(state, { type: "RESTRICTED_PAGE", run_id: state.run_id });
       }
-      return reduceTask(state, { type: "RESTRICTED_PAGE", run_id: state.run_id });
+      if (state.pending_confirm) return discardConfirm(state);
+      // Navigation during a read is picked up by the loading/reconnect path.
+      // If a snapshot is already with the model, replace that stale request.
+      const replan = state.status === "waiting_user"
+        ? state.reason === "guide_action"
+        : state.request_id !== null;
+      if (!replan) return noop(state);
+
+      const runId = state.run_id + 1;
+      const effects: TaskEffect[] = [
+        { type: "ABORT_FETCH" },
+        { type: "CLEAR_CURSOR", tab_id: state.tab_id, run_id: state.run_id },
+        { type: "PERSIST" },
+        { type: "EMIT_STATE" },
+      ];
+      if (!state.waiting_for_tab_focus) {
+        effects.push({ type: "REQUEST_STEP", run_id: runId, mode: state.mode });
+      }
+      return {
+        nextState: {
+          ...state, run_id: runId, status: "running", reason: null, amber_warning: false,
+          pending_action: null, request_id: null, last_error: null,
+          message: state.waiting_for_tab_focus ? "Waiting for the task tab to become active…" : "Reading page…",
+        },
+        effects,
+      };
     }
 
     case "RESTRICTED_PAGE": {
-      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      if ((state.status !== "running" && state.status !== "waiting_user") ||
+          event.run_id !== state.run_id) return noop(state);
       const nextRunId = state.run_id + 1;
       return {
         nextState: {
@@ -707,6 +773,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           reason: null,
           pause_reason: "restricted_page",
           amber_warning: false,
+          pending_action: null,
+          pending_confirm: null,
           request_id: null,
           run_id: nextRunId,
           message: "Navigated to a restricted page. Return to a normal page and press Resume.",
