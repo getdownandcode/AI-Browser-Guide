@@ -6,7 +6,7 @@
  * caps/extracts PageState per docs/architecture.md, and returns a fresh
  * Map<id, WeakRef<Element>> for every snapshot.
  */
-import type { PageElement, PageState } from "./messages";
+import type { PageElement, PageState, SensitiveKind } from "./messages";
 
 export const MAX_PAGE_ELEMENTS = 150;
 export const MAX_LABEL_LENGTH = 80;
@@ -205,21 +205,28 @@ export function createSnapshotId(): string {
   return `s${snapshotSequence}`;
 }
 
+export type StickySensitiveStore =
+  | WeakMap<Element, SensitiveKind>
+  | Map<Element, SensitiveKind>;
+
 export interface ObserveOptions {
   snapshotId?: string;
-  // Hook points for Tickets 05/22 (sticky sensitive marking, profile redaction).
+  // Hook point for Ticket 22 (profile redaction).
   profile?: Readonly<Record<string, string>>;
-  stickySensitive?: ReadonlySet<Element>;
+  stickySensitive?: StickySensitiveStore;
 }
 
 export interface ObserveResult {
   pageState: PageState;
   elementMap: Map<number, WeakRef<Element>>;
+  // Visible button/label targets for hidden <input type="file"> controls.
+  triggerMap: Map<number, WeakRef<Element>>;
   redactions: string[];
 }
 
 interface CandidateMeta extends RankableCandidate {
   element: Element;
+  trigger: Element | null;
   tag: string;
   inputType: string | null;
   role: string;
@@ -235,12 +242,16 @@ export function observe(
 ): ObserveResult {
   const snapshotId = options.snapshotId ?? createSnapshotId();
   const view = doc.defaultView;
+  const baseUrl = doc.URL ?? doc.location?.href ?? "";
   const visibility = new WeakMap<Element, boolean>();
-  const sensitivity = new WeakMap<Element, boolean>();
+  const sensitivity = new WeakMap<Element, SensitiveKind | null>();
   const headings: string[] = [];
   const alerts: string[] = [];
   const seenAlerts = new Set<string>();
   const candidates: CandidateMeta[] = [];
+  let iframeCount = 0;
+  let hasCaptcha = false;
+  let hasPaymentFrame = false;
 
   const isVisible = (element: Element): boolean => {
     const cached = visibility.get(element);
@@ -250,16 +261,37 @@ export function observe(
     return visible;
   };
 
-  const isSensitive = (element: Element): boolean => {
+  const sensitiveKindOf = (element: Element): SensitiveKind | null => {
     const cached = sensitivity.get(element);
     if (cached !== undefined) return cached;
-    const result = isSensitiveControlElement(element);
-    sensitivity.set(element, result);
-    return result;
+    const sticky = options.stickySensitive?.get(element);
+    if (sticky !== undefined) {
+      sensitivity.set(element, sticky);
+      return sticky;
+    }
+    const kind = classifySensitiveElement(element);
+    if (kind !== null) {
+      options.stickySensitive?.set(element, kind);
+    }
+    sensitivity.set(element, kind);
+    return kind;
   };
+
+  const isSensitiveControl = (element: Element): boolean =>
+    isSensitiveTargetControl(element) && sensitiveKindOf(element) !== null;
 
   walkElements(doc, (element) => {
     const tag = element.localName.toLowerCase();
+    // Inspect iframe src hostname/path only; never touch contentDocument/contentWindow.
+    if (tag === "iframe") {
+      if (!isVisible(element)) return;
+      iframeCount += 1;
+      const frameFlag = classifyIframeUrl(element.getAttribute("src"), baseUrl);
+      if (frameFlag === "captcha") hasCaptcha = true;
+      if (frameFlag === "payment") hasPaymentFrame = true;
+      return;
+    }
+
     const explicitRole = firstRoleToken(element);
     const inputType = tag === "input" ? inputTypeOf(element) : null;
     const interactive = isInteractiveElement(element, tag, inputType, explicitRole);
@@ -270,15 +302,16 @@ export function observe(
 
     if (!isHeading && !isAlert && !interactive) return;
 
-    const isHiddenFileInput = tag === "input" && inputType === "file";
-    if (!isHiddenFileInput && !isVisible(element)) return;
+    const isFileInput = tag === "input" && inputType === "file";
+    const elementVisible = isVisible(element);
+    if (!isFileInput && !elementVisible) return;
 
     if (isHeading && headings.length < MAX_HEADINGS) {
-      const headingText = visibleText(element, isSensitive);
+      const headingText = visibleText(element, isSensitiveControl);
       if (headingText) headings.push(headingText);
     }
     if (isAlert && alerts.length < MAX_ALERTS) {
-      const alertText = visibleText(element, isSensitive);
+      const alertText = visibleText(element, isSensitiveControl);
       if (alertText && !seenAlerts.has(alertText)) {
         seenAlerts.add(alertText);
         alerts.push(alertText);
@@ -287,14 +320,17 @@ export function observe(
 
     if (!interactive) return;
 
+    const trigger =
+      isFileInput && !elementVisible ? findFileInputTrigger(element, isVisible) : null;
     const role = roleOf(element, tag, inputType, explicitRole);
     candidates.push({
       element,
+      trigger,
       tag,
       inputType,
       role,
-      inModal: isInsideOpenModal(element),
-      inViewport: isElementInViewport(element, view),
+      inModal: isInsideOpenModal(trigger ?? element),
+      inViewport: isElementInViewport(trigger ?? element, view),
       isFormField: isFormField(element, tag, role, inputType),
     });
   });
@@ -302,31 +338,37 @@ export function observe(
   const selected = rankCandidates(candidates).slice(0, MAX_PAGE_ELEMENTS);
   const elements: PageElement[] = [];
   const mapEntries: Array<readonly [number, Element]> = [];
+  const triggerEntries: Array<readonly [number, Element]> = [];
 
   selected.forEach((candidate, index) => {
     const id = index + 1;
-    elements.push(buildPageElement(candidate, id, isSensitive));
+    elements.push(
+      buildPageElement(candidate, id, sensitiveKindOf, isSensitiveControl),
+    );
     mapEntries.push([id, candidate.element]);
+    if (candidate.trigger) {
+      triggerEntries.push([id, candidate.trigger]);
+    }
   });
 
   const pageState: PageState = {
     snapshot_id: snapshotId,
-    url: stripUrlQueryAndFragment(doc.URL ?? doc.location?.href ?? ""),
+    url: stripUrlQueryAndFragment(baseUrl),
     title: normalizeWhitespace(doc.title ?? ""),
     headings,
     alerts,
-    text: collectPageText(doc, isSensitive),
+    text: collectPageText(doc, isSensitiveControl),
     omitted_count: Math.max(0, candidates.length - selected.length),
-    // Ticket 05 fills CAPTCHA/payment iframe flags; iframe reading is out of scope here.
-    has_captcha: false,
-    has_payment_frame: false,
-    iframe_count: 0,
+    has_captcha: hasCaptcha,
+    has_payment_frame: hasPaymentFrame,
+    iframe_count: iframeCount,
     elements,
   };
 
   return {
     pageState,
     elementMap: createElementMap(mapEntries),
+    triggerMap: createElementMap(triggerEntries),
     redactions: [],
   };
 }
@@ -644,16 +686,24 @@ function visibleText(
 function buildPageElement(
   candidate: CandidateMeta,
   id: number,
-  isSensitive: (element: Element) => boolean,
+  sensitiveKindOf: (element: Element) => SensitiveKind | null,
+  isSensitiveControl: (element: Element) => boolean,
 ): PageElement {
   const { element, tag, inputType, role, inViewport } = candidate;
-  const sensitive = isSensitive(element);
-  const baseLabel = elementBaseLabel(element, tag, inputType, role, isSensitive);
+  const sensitiveKind = sensitiveKindOf(element);
+  const sensitive = sensitiveKind !== null;
+  const baseLabel = elementBaseLabel(
+    element,
+    tag,
+    inputType,
+    role,
+    isSensitiveControl,
+  );
   const checkable = isCheckable(tag, inputType, role);
   const legend = checkable ? fieldsetLegendFor(element) : "";
   const label = legend ? withFieldsetLegend(baseLabel, legend) : baseLabel;
   const optionsInfo = readOptions(element, tag, sensitive);
-  const value = readValue(element, tag, inputType, sensitive, isSensitive);
+  const value = readValue(element, tag, inputType, sensitive, isSensitiveControl);
   const checked = readChecked(element, tag, inputType, role);
   const filled = readFilled(element, tag, role, value, checked);
   return {
@@ -671,7 +721,7 @@ function buildPageElement(
     options: optionsInfo.options,
     options_truncated: optionsInfo.options_truncated,
     in_viewport: inViewport,
-    sensitive: null,
+    sensitive: sensitiveKind,
     error: null,
   };
 }
@@ -713,30 +763,90 @@ function labelText(label: Element): string {
   return collectVisibleText(label, { skipElement: isDescriptorExcluded });
 }
 
-function labelTextFor(element: Element): string {
+function labelsFor(element: Element): Element[] {
+  const collected: Element[] = [];
+  const seen = new Set<Element>();
+  const add = (label: Element): void => {
+    if (seen.has(label)) return;
+    seen.add(label);
+    collected.push(label);
+  };
   const nativeLabels = (element as HTMLInputElement).labels;
   if (nativeLabels) {
-    for (const label of Array.from(nativeLabels)) {
-      const text = labelText(label);
-      if (text) return text;
-    }
+    for (const label of Array.from(nativeLabels)) add(label);
   }
   for (let node = composedParent(element); node; node = composedParent(node)) {
-    if (node.localName.toLowerCase() === "label") {
-      const text = labelText(node);
-      if (text) return text;
-    }
+    if (node.localName.toLowerCase() === "label") add(node);
   }
   const id = element.getAttribute("id");
-  if (!id) return "";
-  const root = rootOf(element);
-  for (const label of Array.from(root.querySelectorAll("label[for]"))) {
-    if (label.getAttribute("for") === id) {
-      const text = labelText(label);
-      if (text) return text;
+  if (id) {
+    const root = rootOf(element);
+    for (const label of Array.from(root.querySelectorAll("label[for]"))) {
+      if (label.getAttribute("for") === id) add(label);
     }
   }
+  return collected;
+}
+
+function labelTextFor(element: Element): string {
+  for (const label of labelsFor(element)) {
+    const text = labelText(label);
+    if (text) return text;
+  }
   return "";
+}
+
+const FILE_TRIGGER_PATTERN = /\b(?:upload|attach|choose|browse|resume|cv|file|select)\b/i;
+
+function isFileTriggerButton(element: Element): boolean {
+  const tag = element.localName.toLowerCase();
+  if (tag === "button") return true;
+  if (tag === "input") return BUTTON_INPUT_TYPES.has(inputTypeOf(element));
+  return firstRoleToken(element) === "button";
+}
+
+function findFileInputTrigger(
+  element: Element,
+  isVisible: (node: Element) => boolean,
+): Element | null {
+  for (const label of labelsFor(element)) {
+    if (isVisible(label)) return label;
+  }
+
+  const labelledBy = element.getAttribute("aria-labelledby");
+  if (labelledBy) {
+    const root = rootOf(element);
+    for (const id of labelledBy.trim().split(/\s+/)) {
+      if (!id) continue;
+      const referenced = root.getElementById(id);
+      if (referenced && referenced !== element && isVisible(referenced)) {
+        return referenced;
+      }
+    }
+  }
+
+  const parent = composedParent(element);
+  if (!parent) return null;
+  const parentTag = parent.localName.toLowerCase();
+  if (parentTag === "body" || parentTag === "html") return null;
+  const candidateButtons: Element[] = [];
+  walkElements(parent, (node) => {
+    if (node === element || !isFileTriggerButton(node) || !isVisible(node)) return;
+    candidateButtons.push(node);
+  });
+  const matching = candidateButtons.find((button) => {
+    const text = [
+      button.getAttribute("aria-label"),
+      button.getAttribute("title"),
+      buttonValueOf(button, button.localName.toLowerCase(), inputTypeOf(button)),
+      collectVisibleText(button, { skipElement: isDescriptorExcluded }),
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return FILE_TRIGGER_PATTERN.test(text);
+  });
+  if (matching) return matching;
+  return candidateButtons.length === 1 ? candidateButtons[0] : null;
 }
 
 function fieldsetLegendFor(element: Element): string {
@@ -838,24 +948,81 @@ function readOptions(
   return capOptions(Array.from((element as HTMLSelectElement).options).map(optionLabel));
 }
 
+const CAPTCHA_WIDGET_CLASSES = new Set(["g-recaptcha", "h-captcha", "cf-turnstile"]);
+const CAPTCHA_IFRAME_DOMAINS = ["recaptcha.net", "hcaptcha.com", "challenges.cloudflare.com"];
+const PAYMENT_IFRAME_DOMAINS = ["razorpay.com", "stripe.com", "payu.in", "paypal.com"];
+
+const CARD_PATTERN = /\b(?:card (?:number|no)|cvv|cvc|expiry|name on card|upi pin)\b/;
+const OTP_PATTERN = /\b(?:otp|one time (?:password|code)|verification code|2fa)\b/;
+const PASSWORD_PATTERN = /\b(?:password|passcode|passwd|pwd|mpin|tpin|pin)\b/;
+
+function matchesDomain(hostname: string, domain: string): boolean {
+  return hostname === domain || hostname.endsWith(`.${domain}`);
+}
+
+/**
+ * Visible iframe hostname/path classifier from docs/safety.md.
+ * Checks src URL only — never reads inside cross-origin or same-origin iframes.
+ */
+export function classifyIframeUrl(
+  rawSrc: string | null | undefined,
+  baseUrl?: string,
+): "captcha" | "payment" | null {
+  if (!rawSrc) return null;
+  let parsed: URL;
+  try {
+    parsed = baseUrl ? new URL(rawSrc, baseUrl) : new URL(rawSrc);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  const pathname = parsed.pathname.toLowerCase();
+  if (
+    matchesDomain(hostname, "google.com") &&
+    (pathname === "/recaptcha" || pathname.startsWith("/recaptcha/"))
+  ) {
+    return "captcha";
+  }
+  if (CAPTCHA_IFRAME_DOMAINS.some((domain) => matchesDomain(hostname, domain))) {
+    return "captcha";
+  }
+  if (PAYMENT_IFRAME_DOMAINS.some((domain) => matchesDomain(hostname, domain))) {
+    return "payment";
+  }
+  return null;
+}
+
 function tokenizeSensitiveWords(value: string): string[] {
   return value
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/([a-zA-Z])([0-9])/g, "$1 $2")
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
 }
 
-/** Pure sensitive-word classifier from docs/safety.md (splits camelCase, `_`, `-`). */
-export function isSensitiveValueText(value: string): boolean {
+/**
+ * Deterministic sensitive-field text classifier matching docs/safety.md.
+ * Priority: captcha -> card -> otp (inputs only) -> password (excluding "pin code"/"pincode").
+ */
+export function classifySensitiveText(
+  value: string,
+  isInput = true,
+): SensitiveKind | null {
+  if (value.toLowerCase().includes("captcha")) return "captcha";
   const normalized = ` ${tokenizeSensitiveWords(value).join(" ")} `;
+  if (CARD_PATTERN.test(normalized)) return "card";
+  if (isInput && OTP_PATTERN.test(normalized)) return "otp";
   const withoutPinCode = normalized.replace(/\bpin code\b/g, " ");
-  return (
-    /\b(?:password|passcode|passwd|pwd|mpin|tpin|pin)\b/.test(withoutPinCode) ||
-    /\b(?:otp|one time (?:password|code)|verification code|2fa)\b/.test(normalized) ||
-    /\b(?:card (?:number|no)|cvv|cvc|expiry|name on card|upi pin)\b/.test(normalized)
-  );
+  if (PASSWORD_PATTERN.test(withoutPinCode)) return "password";
+  return null;
+}
+
+/** Pure sensitive-word boolean helper (kept for backwards compatibility with Ticket 04 tests). */
+export function isSensitiveValueText(value: string): boolean {
+  return classifySensitiveText(value, true) !== null;
 }
 
 interface SensitiveFieldSources {
@@ -867,53 +1034,96 @@ interface SensitiveFieldSources {
   placeholder: string | null;
   name: string | null;
   id: string | null;
+  isInput: boolean;
+  inCaptchaWidget: boolean;
 }
 
-function isSensitiveFieldDescriptor(sources: SensitiveFieldSources): boolean {
-  if ((sources.type ?? "").toLowerCase() === "password") return true;
+function classifySensitiveFieldDescriptor(
+  sources: SensitiveFieldSources,
+): SensitiveKind | null {
+  if (sources.inCaptchaWidget) return "captcha";
+
   const autocompleteTokens = (sources.autocomplete ?? "")
     .toLowerCase()
     .split(/\s+/)
     .filter(Boolean);
-  if (
-    autocompleteTokens.some(
-      (token) => token.startsWith("cc-") || isSensitiveValueText(token),
-    )
-  ) {
-    return true;
-  }
-  return [
+  const descriptors = [
     sources.labelledBy,
     sources.ariaLabel,
     sources.label,
     sources.placeholder,
     sources.name,
     sources.id,
-  ].some(
-    (descriptor) =>
-      typeof descriptor === "string" &&
-      descriptor.length > 0 &&
-      isSensitiveValueText(descriptor),
-  );
+  ].filter((value): value is string => typeof value === "string" && value.length > 0);
+
+  // Check across all descriptors in specificity order (captcha -> card -> otp -> password).
+  if (descriptors.some((text) => text.toLowerCase().includes("captcha"))) {
+    return "captcha";
+  }
+  if (autocompleteTokens.some((token) => token.startsWith("cc-"))) {
+    return "card";
+  }
+  const tokenized = descriptors.map((text) => ` ${tokenizeSensitiveWords(text).join(" ")} `);
+  if (tokenized.some((text) => CARD_PATTERN.test(text))) {
+    return "card";
+  }
+  if (sources.isInput) {
+    if (autocompleteTokens.includes("one-time-code")) {
+      return "otp";
+    }
+    if (tokenized.some((text) => OTP_PATTERN.test(text))) {
+      return "otp";
+    }
+  }
+  if ((sources.type ?? "").toLowerCase() === "password") return "password";
+  if (
+    autocompleteTokens.some(
+      (token) => token === "current-password" || token === "new-password",
+    )
+  ) {
+    return "password";
+  }
+  if (
+    tokenized.some((text) => PASSWORD_PATTERN.test(text.replace(/\bpin code\b/g, " ")))
+  ) {
+    return "password";
+  }
+  return null;
 }
 
-/**
- * Conservative pre-Ticket-05 guard: classify from full (uncapped) descriptors
- * before any value, editable text, page text, or select option reads.
- */
-function isSensitiveControlElement(element: Element): boolean {
+function isInsideCaptchaWidget(element: Element): boolean {
+  for (let node: Element | null = element; node; node = composedParent(node)) {
+    const rawClass = node.getAttribute("class");
+    if (!rawClass) continue;
+    const classes = rawClass.trim().split(/\s+/);
+    if (classes.some((name) => CAPTCHA_WIDGET_CLASSES.has(name))) return true;
+  }
+  return false;
+}
+
+function isSensitiveTargetControl(element: Element): boolean {
   const tag = element.localName.toLowerCase();
   const role = firstRoleToken(element);
-  const isControl =
+  return (
     tag === "input" ||
     tag === "textarea" ||
     tag === "select" ||
     isContentEditableHost(element) ||
     role === "textbox" ||
     role === "searchbox" ||
-    role === "spinbutton";
-  if (!isControl) return false;
-  return isSensitiveFieldDescriptor({
+    role === "spinbutton"
+  );
+}
+
+/**
+ * Classify from full (uncapped) descriptors before any value, editable text,
+ * page text, or select option reads. Captcha widget containers mark any descendant.
+ */
+function classifySensitiveElement(element: Element): SensitiveKind | null {
+  if (isInsideCaptchaWidget(element)) return "captcha";
+  if (!isSensitiveTargetControl(element)) return null;
+  const tag = element.localName.toLowerCase();
+  return classifySensitiveFieldDescriptor({
     type: tag === "input" ? inputTypeOf(element) : null,
     autocomplete: element.getAttribute("autocomplete"),
     labelledBy: ariaLabelledByText(element),
@@ -922,6 +1132,8 @@ function isSensitiveControlElement(element: Element): boolean {
     placeholder: element.getAttribute("placeholder"),
     name: element.getAttribute("name"),
     id: element.getAttribute("id"),
+    isInput: tag === "input",
+    inCaptchaWidget: false,
   });
 }
 

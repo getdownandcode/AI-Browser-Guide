@@ -28,6 +28,7 @@ function clearDebugHighlights(): void {
 export function highlightObservedElements(
   pageElements: readonly PageElement[],
   elementMap: Map<number, WeakRef<Element>>,
+  triggerMap?: Map<number, WeakRef<Element>>,
 ): void {
   clearDebugHighlights();
 
@@ -77,7 +78,8 @@ export function highlightObservedElements(
 
   const entries: HighlightEntry[] = [];
   for (const item of pageElements) {
-    const element = elementMap.get(item.id)?.deref();
+    const element =
+      triggerMap?.get(item.id)?.deref() ?? elementMap.get(item.id)?.deref();
     if (!element || !element.isConnected) continue;
 
     const box = document.createElement("div");

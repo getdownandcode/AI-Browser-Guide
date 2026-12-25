@@ -11,6 +11,8 @@ import {
   MAX_VALUE_LENGTH,
   capOptions,
   chooseLabel,
+  classifyIframeUrl,
+  classifySensitiveText,
   createElementMap,
   createSnapshotId,
   isSensitiveValueText,
@@ -1157,4 +1159,301 @@ test("visible text keeps inline adjacency and separates block content", () => {
   );
   assert.deepEqual(state.headings, ["Profile"]);
   assert.ok(state.text.includes("Prototype rocks"));
+});
+
+test("classifySensitiveText implements docs/safety.md rules and fixes 2FA/pinCode1 edge cases", () => {
+  const passwordCases = [
+    "password",
+    "passcode",
+    "passwd",
+    "pwd",
+    "mpin",
+    "tpin",
+    "pin",
+    "m_pin",
+    "t-pin",
+    "userPassword",
+    "user_password",
+    "user-password",
+    "shipping_pin_code_password",
+  ];
+  for (const value of passwordCases) {
+    assert.equal(classifySensitiveText(value, true), "password", `expected password: ${value}`);
+    assert.equal(isSensitiveValueText(value), true, `expected sensitive: ${value}`);
+  }
+
+  const otpCases = [
+    "otp",
+    "OTP",
+    "login_otp",
+    "otp2",
+    "one-time password",
+    "one-time code",
+    "oneTimeCode",
+    "verification code",
+    "verification_code",
+    "2FA",
+    "login_2FA",
+    "enter2FA",
+    "pinCode2FA",
+  ];
+  for (const value of otpCases) {
+    assert.equal(classifySensitiveText(value, true), "otp", `expected otp for input: ${value}`);
+  }
+  // OTP keywords apply to inputs only.
+  for (const value of ["otp", "one-time code", "verification code", "2FA", "login_2FA"]) {
+    assert.equal(classifySensitiveText(value, false), null, `expected null for non-input: ${value}`);
+  }
+  // "one-time password" still trips the password rule on non-inputs.
+  assert.equal(classifySensitiveText("one-time password", false), "password");
+
+  const cardCases = [
+    "card number",
+    "card_number",
+    "card-number",
+    "cardNo",
+    "card_no",
+    "cvv",
+    "cvc",
+    "expiry",
+    "cardExpiry",
+    "name on card",
+    "nameOnCard",
+    "upi pin",
+    "upi_pin",
+    "upiPin",
+  ];
+  for (const value of cardCases) {
+    assert.equal(classifySensitiveText(value, true), "card", `expected card: ${value}`);
+  }
+
+  const captchaCases = ["captcha", "Enter CAPTCHA", "reCAPTCHA", "hcaptcha_response"];
+  for (const value of captchaCases) {
+    assert.equal(classifySensitiveText(value, true), "captcha", `expected captcha: ${value}`);
+  }
+
+  const nonSensitive = [
+    "pin code",
+    "pincode",
+    "pin_code",
+    "pin-code",
+    "PIN code",
+    "pinCode1",
+    "PINCode2",
+    "pinCodeInput",
+    "pincode1",
+    "email",
+    "full name",
+    "destination",
+    "opinion",
+    "spinning",
+    "pine tree",
+  ];
+  for (const value of nonSensitive) {
+    assert.equal(classifySensitiveText(value, true), null, `expected non-sensitive: ${value}`);
+    assert.equal(isSensitiveValueText(value), false, `expected non-sensitive bool: ${value}`);
+  }
+});
+
+test("observe classifies autocomplete, captcha widgets, input-only OTP, and keeps pinCode1 safe", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  append(body, makeElement(doc, "input", { type: "text", attrs: { id: "pinCode1", "aria-label": "Postal PIN code" }, value: "560001" }));
+  append(body, makeElement(doc, "input", { type: "text", attrs: { autocomplete: "current-password", "aria-label": "Pass" } }));
+  append(body, makeElement(doc, "input", { type: "text", attrs: { autocomplete: "section-billing cc-csc", "aria-label": "Code" } }));
+  append(body, makeElement(doc, "input", { type: "text", attrs: { autocomplete: "one-time-code", "aria-label": "Code" } }));
+  append(body, makeElement(doc, "textarea", { attrs: { "aria-label": "2FA recovery notes" }, value: "public note" }));
+  const widget = append(body, makeElement(doc, "div", { attrs: { class: "g-recaptcha" } }));
+  append(widget, makeElement(doc, "input", { type: "text", attrs: { "aria-label": "Response" } }));
+
+  const elements = observe(doc, { snapshotId: "s-sens" }).pageState.elements;
+  const byLabel = (label) => elements.find((item) => item.label === label);
+  assert.equal(byLabel("Postal PIN code")?.sensitive, null);
+  assert.equal(byLabel("Postal PIN code")?.value, "560001");
+  assert.equal(byLabel("Pass")?.sensitive, "password");
+  assert.equal(byLabel("Pass")?.value, null);
+  assert.equal(byLabel("2FA recovery notes")?.sensitive, null);
+  assert.equal(byLabel("2FA recovery notes")?.value, "public note");
+  assert.equal(byLabel("Response")?.sensitive, "captcha");
+  assert.equal(byLabel("Response")?.value, null);
+  const codes = elements.filter((item) => item.label === "Code").map((item) => item.sensitive);
+  assert.deepEqual(codes, ["card", "otp"]);
+});
+
+test("observe keeps sticky sensitive nodes marked after toggling type=text without reading value", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  const input = append(
+    body,
+    makeElement(doc, "input", {
+      type: "password",
+      attrs: { "aria-label": "Secret" },
+    }),
+  );
+  Object.defineProperty(input, "value", {
+    configurable: true,
+    get() {
+      throw new Error("sticky sensitive value must never be read");
+    },
+  });
+
+  const stickySensitive = new WeakMap();
+  const first = observe(doc, { snapshotId: "s-sticky-1", stickySensitive });
+  assert.equal(first.pageState.elements[0].sensitive, "password");
+  assert.equal(first.pageState.elements[0].value, null);
+
+  // Simulate a "show password" toggle that flips type=text and rewrites the label.
+  input.type = "text";
+  input.attributes["aria-label"] = "Visible text";
+  const second = observe(doc, { snapshotId: "s-sticky-2", stickySensitive });
+  assert.equal(second.pageState.elements[0].label, "Visible text");
+  assert.equal(second.pageState.elements[0].sensitive, "password");
+  assert.equal(second.pageState.elements[0].value, null);
+  assert.equal(second.pageState.elements[0].filled, false);
+});
+
+test("classifyIframeUrl and observe compute iframe flags without reading inside iframes", () => {
+  const base = "https://shop.example.com/checkout";
+  const captchaUrls = [
+    "https://www.google.com/recaptcha/api2/anchor?k=abc",
+    "https://google.com/recaptcha",
+    "https://www.recaptcha.net/recaptcha/api2/bframe",
+    "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html",
+    "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b",
+  ];
+  for (const url of captchaUrls) {
+    assert.equal(classifyIframeUrl(url, base), "captcha", `expected captcha: ${url}`);
+  }
+  const paymentUrls = [
+    "https://api.razorpay.com/v1/checkout/embedded",
+    "https://js.stripe.com/v3/elements-inner-card.html",
+    "https://secure.payu.in/_payment",
+    "https://www.paypal.com/checkoutnow",
+  ];
+  for (const url of paymentUrls) {
+    assert.equal(classifyIframeUrl(url, base), "payment", `expected payment: ${url}`);
+  }
+  const neutralUrls = [
+    "https://www.google.com/search?q=recaptcha",
+    "https://evilgoogle.com/recaptcha/api2",
+    "https://evil-stripe.com/pay",
+    "https://example.com/?next=https://razorpay.com",
+    "about:blank",
+    "javascript:void(0)",
+    "",
+    null,
+  ];
+  for (const url of neutralUrls) {
+    assert.equal(classifyIframeUrl(url, base), null, `expected null: ${String(url)}`);
+  }
+
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  const captchaFrame = append(
+    body,
+    makeElement(doc, "iframe", {
+      attrs: { src: "https://www.google.com/recaptcha/api2/anchor?k=1" },
+    }),
+  );
+  const paymentFrame = append(
+    body,
+    makeElement(doc, "iframe", {
+      attrs: { src: "https://checkout.stripe.com/v3/frame" },
+    }),
+  );
+  append(body, makeElement(doc, "iframe", { attrs: { src: "about:blank" } }));
+  // Hidden iframe must not be counted or raise flags.
+  append(
+    body,
+    makeElement(doc, "iframe", {
+      attrs: { src: "https://api.razorpay.com/v1/checkout" },
+      display: "none",
+      rect: ZERO_RECT,
+    }),
+  );
+  for (const frame of [captchaFrame, paymentFrame]) {
+    for (const property of ["contentDocument", "contentWindow"]) {
+      Object.defineProperty(frame, property, {
+        configurable: true,
+        get() {
+          throw new Error(`iframe ${property} must never be read`);
+        },
+      });
+    }
+  }
+
+  const state = observe(doc, { snapshotId: "s-iframes" }).pageState;
+  assert.equal(state.iframe_count, 3);
+  assert.equal(state.has_captcha, true);
+  assert.equal(state.has_payment_frame, true);
+});
+
+test("observe maps hidden file inputs to their visible label or sibling trigger button", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+
+  // Case 1: label[for] trigger.
+  const labelFor = append(
+    body,
+    makeElement(doc, "label", { attrs: { for: "resume-id" }, text: "Upload resume" }),
+  );
+  const fileWithLabel = append(
+    body,
+    makeElement(doc, "input", {
+      type: "file",
+      attrs: { id: "resume-id" },
+      display: "none",
+      rect: ZERO_RECT,
+    }),
+  );
+
+  // Case 2: sibling button inside a wrapper div.
+  const wrapper = append(body, makeElement(doc, "div"));
+  const fileWithButton = append(
+    wrapper,
+    makeElement(doc, "input", {
+      type: "file",
+      attrs: { "aria-label": "Cover letter" },
+      display: "none",
+      rect: ZERO_RECT,
+    }),
+  );
+  const uploadButton = append(
+    wrapper,
+    makeElement(doc, "button", { text: "Choose file" }),
+  );
+
+  // Case 3: direct child of <body> with an unrelated button must not bind to it.
+  const orphanFile = append(
+    body,
+    makeElement(doc, "input", {
+      type: "file",
+      attrs: { "aria-label": "Orphan file" },
+      display: "none",
+      rect: ZERO_RECT,
+    }),
+  );
+  append(body, makeElement(doc, "button", { text: "Upload logo" }));
+
+  const result = observe(doc, { snapshotId: "s-files" });
+  const findByLabel = (label) =>
+    result.pageState.elements.find((item) => item.label === label);
+
+  const resumeItem = findByLabel("Upload resume");
+  assert.ok(resumeItem);
+  assert.equal(resumeItem.in_viewport, true);
+  assert.equal(result.elementMap.get(resumeItem.id)?.deref(), fileWithLabel);
+  assert.equal(result.triggerMap.get(resumeItem.id)?.deref(), labelFor);
+
+  const coverItem = findByLabel("Cover letter");
+  assert.ok(coverItem);
+  assert.equal(coverItem.in_viewport, true);
+  assert.equal(result.elementMap.get(coverItem.id)?.deref(), fileWithButton);
+  assert.equal(result.triggerMap.get(coverItem.id)?.deref(), uploadButton);
+
+  const orphanItem = findByLabel("Orphan file");
+  assert.ok(orphanItem);
+  assert.equal(orphanItem.in_viewport, false);
+  assert.equal(result.elementMap.get(orphanItem.id)?.deref(), orphanFile);
+  assert.equal(result.triggerMap.get(orphanItem.id), undefined);
 });
