@@ -4,6 +4,15 @@ version = "0.1.0"
 description = "Local FastAPI + Postgres backend for AI Browser Guide."
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.115",
     "psycopg[binary]>=3.2",
+    "pydantic>=2.9",
     "python-dotenv>=1.0",
+    "uvicorn>=0.32",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28",
+    "pytest>=8.3",
 ]
