@@ -300,6 +300,66 @@ body {
   gap: 12px;
 }
 
+.mode-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.start-button {
+  padding: 9px 20px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-bg);
+  color: var(--pill-ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: opacity 180ms ease;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.start-button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.start-button:focus-visible {
+  outline: 2px solid var(--focus-ground);
+  outline-offset: 3px;
+}
+
+.step-log {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding-top: 8px;
+  border-top: 1px solid var(--ground-line);
+}
+
+.step-log__entry {
+  margin: 0;
+  color: var(--ground-ink);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  overflow-wrap: break-word;
+}
+
+.step-log__error {
+  margin: 0;
+  color: var(--ground-warn);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+}
+
 .segmented {
   display: inline-flex;
   align-items: center;
@@ -444,6 +504,7 @@ body {
 
   .goal-input,
   .segment,
+  .start-button,
   .ping-button {
     transition: none;
   }

@@ -1,13 +1,19 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { MeadowRiseBackdrop } from "../components/ui/meadow-rise-backdrop";
 import type {
   Mode,
   ObserveDebugResult,
   PanelToWorkerMessage,
   PingResult,
+  TaskStatus,
   WorkerToPanelMessage,
 } from "../core/messages";
-import { MAX_TEXT_LENGTH, validateMessageForRun } from "../core/messages";
+import {
+  MAX_TEXT_LENGTH,
+  isTrustedExtensionSender,
+  validateMessage,
+  validateMessageForRun,
+} from "../core/messages";
 
 type PanelPingStatus = PingResult | "worker_error";
 type PanelObserveStatus = ObserveDebugResult | "worker_error";
@@ -16,6 +22,31 @@ interface ObserveOutcome {
   result: PanelObserveStatus;
   count: number;
   omitted_count: number;
+}
+
+interface TaskSnapshot {
+  status: TaskStatus;
+  message: string | null;
+  ui_log: string[];
+  last_error: string | null;
+}
+
+const INITIAL_TASK: TaskSnapshot = {
+  status: "idle",
+  message: null,
+  ui_log: [],
+  last_error: null,
+};
+
+function toTaskSnapshot(
+  msg: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>,
+): TaskSnapshot {
+  return {
+    status: msg.status,
+    message: msg.message,
+    ui_log: msg.ui_log,
+    last_error: msg.last_error,
+  };
 }
 
 const MODES: ReadonlyArray<{ value: Mode; label: string }> = [
@@ -78,6 +109,56 @@ export function App() {
   const [pinging, setPinging] = useState(false);
   const [observeOutcome, setObserveOutcome] = useState<ObserveOutcome | null>(null);
   const [observing, setObserving] = useState(false);
+  const [taskState, setTaskState] = useState<TaskSnapshot>(INITIAL_TASK);
+  const [starting, setStarting] = useState(false);
+
+  useEffect(() => {
+    const onMessage = (message: unknown, sender: chrome.runtime.MessageSender) => {
+      if (!isTrustedExtensionSender(sender, chrome.runtime.id)) return;
+      const validated = validateMessage(message);
+      if (validated.ok && validated.message.type === "STATE_UPDATED") {
+        panelRunSequence = Math.max(panelRunSequence, validated.message.run_id);
+        setTaskState(toTaskSnapshot(validated.message));
+      }
+    };
+    chrome.runtime.onMessage.addListener(onMessage);
+    // Do NOT check run_id on GET_STATE: the worker's saved state holds the authoritative run_id.
+    const getStateRequest: PanelToWorkerMessage = { type: "GET_STATE", run_id: nextRunId() };
+    void chrome.runtime
+      .sendMessage(getStateRequest)
+      .then((response: unknown) => {
+        const validated = validateMessage(response);
+        if (!validated.ok || validated.message.type !== "STATE_UPDATED") return;
+        panelRunSequence = Math.max(panelRunSequence, validated.message.run_id);
+        setTaskState(toTaskSnapshot(validated.message));
+      })
+      .catch((error) => console.error("GET_STATE request failed:", error));
+    return () => chrome.runtime.onMessage.removeListener(onMessage);
+  }, []);
+
+  async function startTask() {
+    const trimmed = goal.trim();
+    if (!trimmed) return;
+    setStarting(true);
+    try {
+      const response = await sendPanelMessage(
+        { type: "START_TASK", run_id: nextRunId(), goal: trimmed, mode },
+        "STATE_UPDATED",
+      );
+      if (response) {
+        setTaskState(toTaskSnapshot(response));
+      } else {
+        setTaskState({
+          status: "failed",
+          message: "Could not reach extension service worker.",
+          ui_log: ["Could not reach extension service worker."],
+          last_error: "worker_error",
+        });
+      }
+    } finally {
+      setStarting(false);
+    }
+  }
 
   async function pingActiveTab() {
     setPinging(true);
@@ -142,22 +223,48 @@ export function App() {
 
       <section className="forest-zone">
         <div className="mode-block">
-          <div className="segmented" role="group" aria-label="Mode">
-            {MODES.map((option) => (
-              <button
-                key={option.value}
-                type="button"
-                className={mode === option.value ? "segment active" : "segment"}
-                aria-pressed={mode === option.value}
-                onClick={() => setMode(option.value)}
-              >
-                {option.label}
-              </button>
-            ))}
+          <div className="mode-actions">
+            <div className="segmented" role="group" aria-label="Mode">
+              {MODES.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  className={mode === option.value ? "segment active" : "segment"}
+                  aria-pressed={mode === option.value}
+                  onClick={() => setMode(option.value)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="start-button"
+              onClick={() => void startTask()}
+              disabled={starting || !goal.trim()}
+            >
+              {starting ? "Starting…" : "Start"}
+            </button>
           </div>
           <p className="mode-description" aria-live="polite">
             {MODE_DESCRIPTIONS[mode]}
           </p>
+          {(taskState.ui_log.length > 0 || taskState.message) && (
+            <div
+              className="step-log"
+              aria-live="polite"
+              data-status={taskState.status}
+            >
+              {taskState.ui_log.map((entry, index) => (
+                <p key={`${index}-${entry}`} className="step-log__entry">
+                  {entry}
+                </p>
+              ))}
+              {taskState.last_error && (
+                <p className="step-log__error">{taskState.last_error}</p>
+              )}
+            </div>
+          )}
         </div>
 
         {/* TEMPORARY (Ticket 03): connection check; replaced by task controls in Ticket 13. */}
