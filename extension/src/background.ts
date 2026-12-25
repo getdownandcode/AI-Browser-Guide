@@ -241,17 +241,27 @@ function isRunStale(runId: number): boolean {
   return currentState.run_id !== runId || currentState.status !== "running";
 }
 
+function failRun(
+  runId: number,
+  error: string,
+  failureReason: string | null,
+  message: string,
+  logEntry: string = `Failed: ${error}`,
+): Promise<StateUpdatedMessage> {
+  return dispatch({
+    type: "FAIL",
+    run_id: runId,
+    error,
+    failure_reason: failureReason,
+    message,
+    log_entry: logEntry,
+  });
+}
+
 async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): Promise<void> {
   const tabId = currentState.tab_id;
   if (tabId === null) {
-    await dispatch({
-      type: "FAIL",
-      run_id: runId,
-      error: "unsupported_page",
-      failure_reason: null,
-      message: "Open a normal http(s) page first.",
-      log_entry: "Open a normal http(s) page first.",
-    });
+    await failRun(runId, "unsupported_page", null, "Open a normal http(s) page first.", "Open a normal http(s) page first.");
     return;
   }
 
@@ -259,14 +269,7 @@ async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): 
   try {
     tab = await chrome.tabs.get(tabId);
   } catch {
-    await dispatch({
-      type: "FAIL",
-      run_id: runId,
-      error: "tab_closed",
-      failure_reason: "tab_closed",
-      message: "Task tab was closed.",
-      log_entry: "Task tab was closed.",
-    });
+    await failRun(runId, "tab_closed", "tab_closed", "Task tab was closed.", "Task tab was closed.");
     return;
   }
   if (isRunStale(runId)) return;
@@ -274,17 +277,14 @@ async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): 
   const pingResult = await pingTab(tab, runId);
   if (isRunStale(runId)) return;
   if (pingResult !== "connected") {
-    await dispatch({
-      type: "FAIL",
-      run_id: runId,
-      error: pingResult,
-      failure_reason: null,
-      message:
-        pingResult === "unsupported_page"
-          ? "This page is restricted (unsupported_page)."
-          : "Could not reach the page (injection_failed). Reload the tab and try again.",
-      log_entry: `Failed: ${pingResult}`,
-    });
+    await failRun(
+      runId,
+      pingResult,
+      null,
+      pingResult === "unsupported_page"
+        ? "This page is restricted (unsupported_page)."
+        : "Could not reach the page (injection_failed). Reload the tab and try again.",
+    );
     return;
   }
 
@@ -302,14 +302,7 @@ async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): 
     });
     if (isRunStale(runId) || controller.signal.aborted) return;
     if (!resp.ok) {
-      await dispatch({
-        type: "FAIL",
-        run_id: runId,
-        error: "backend_error",
-        failure_reason: "backend_error",
-        message: `Backend /tasks returned HTTP ${resp.status}.`,
-        log_entry: `Failed: backend_error (${resp.status})`,
-      });
+      await failRun(runId, "backend_error", "backend_error", `Backend /tasks returned HTTP ${resp.status}.`, `Failed: backend_error (${resp.status})`);
       return;
     }
     const data = (await resp.json()) as { task_id?: unknown };
@@ -319,28 +312,14 @@ async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): 
     }
     if (isRunStale(runId) || controller.signal.aborted) return;
     if (typeof data.task_id !== "string" || !data.task_id) {
-      await dispatch({
-        type: "FAIL",
-        run_id: runId,
-        error: "backend_error",
-        failure_reason: "backend_error",
-        message: "Backend /tasks returned an invalid task_id.",
-        log_entry: "Failed: backend_error",
-      });
+      await failRun(runId, "backend_error", "backend_error", "Backend /tasks returned an invalid task_id.");
       return;
     }
     taskId = data.task_id;
   } catch (error) {
     if (isRunStale(runId) || controller.signal.aborted) return;
     console.error("Failed to create task:", error);
-    await dispatch({
-      type: "FAIL",
-      run_id: runId,
-      error: "backend_error",
-      failure_reason: "backend_error",
-      message: "Could not reach backend at http://127.0.0.1:8000.",
-      log_entry: "Failed: backend_error",
-    });
+    await failRun(runId, "backend_error", "backend_error", "Could not reach backend at http://127.0.0.1:8000.");
     return;
   } finally {
     if (activeFetchAbort === controller) activeFetchAbort = null;
@@ -358,14 +337,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   try {
     tab = await chrome.tabs.get(tabId);
   } catch {
-    await dispatch({
-      type: "FAIL",
-      run_id: runId,
-      error: "tab_closed",
-      failure_reason: "tab_closed",
-      message: "Task tab was closed.",
-      log_entry: "Task tab was closed.",
-    });
+    await failRun(runId, "tab_closed", "tab_closed", "Task tab was closed.", "Task tab was closed.");
     return;
   }
   if (isRunStale(runId)) return;
@@ -378,14 +350,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   const pageState = await observeTab(tabId, runId, snapshotId);
   if (isRunStale(runId)) return;
   if (!pageState) {
-    await dispatch({
-      type: "FAIL",
-      run_id: runId,
-      error: "not_found",
-      failure_reason: null,
-      message: "Could not read interactive elements from this page.",
-      log_entry: "Failed: could not read page",
-    });
+    await failRun(runId, "not_found", null, "Could not read interactive elements from this page.", "Failed: could not read page");
     return;
   }
 
@@ -423,52 +388,30 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     return;
   }
   if (outcome.kind === "model_error") {
-    await dispatch({
-      type: "FAIL",
-      run_id: runId,
-      error: "model_error",
-      failure_reason: "model_error",
-      message: "Model returned an invalid action (model_error).",
-      log_entry: "Failed: model_error",
-    });
+    await failRun(runId, "model_error", "model_error", "Model returned an invalid action (model_error).");
     return;
   }
   if (outcome.kind === "backend_error") {
     const suffix = outcome.status !== null ? ` (${outcome.status})` : "";
-    await dispatch({
-      type: "FAIL",
-      run_id: runId,
-      error: "backend_error",
-      failure_reason: "backend_error",
-      message: `Backend /step failed${suffix}.`,
-      log_entry: `Failed: backend_error${suffix}`,
-    });
+    await failRun(runId, "backend_error", "backend_error", `Backend /step failed${suffix}.`, `Failed: backend_error${suffix}`);
     return;
   }
 
   const data = outcome.data as { step?: unknown; action?: unknown };
   if (typeof data.step !== "number" || !isAction(data.action)) {
-    await dispatch({
-      type: "FAIL",
-      run_id: runId,
-      error: "backend_error",
-      failure_reason: "backend_error",
-      message: "Backend /step returned an invalid payload.",
-      log_entry: "Failed: backend_error",
-    });
+    await failRun(runId, "backend_error", "backend_error", "Backend /step returned an invalid payload.");
     return;
   }
 
   const { step, action } = { step: data.step, action: data.action };
   if (action.snapshot_id !== snapshotId) {
-    await dispatch({
-      type: "FAIL",
-      run_id: runId,
-      error: "stale_snapshot",
-      failure_reason: null,
-      message: `Rejected stale action (expected ${snapshotId}, got ${action.snapshot_id}).`,
-      log_entry: `Rejected stale snapshot: ${action.snapshot_id}`,
-    });
+    await failRun(
+      runId,
+      "stale_snapshot",
+      null,
+      `Rejected stale action (expected ${snapshotId}, got ${action.snapshot_id}).`,
+      `Rejected stale snapshot: ${action.snapshot_id}`,
+    );
     return;
   }
 
@@ -650,6 +593,8 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     return true;
   }
 
+  // START/PAUSE/RESUME/STOP always advance the worker-owned run_id.
+  // CONTINUE/USER_REPLY/CONFIRM must echo currentState.run_id (enforced in reduceTask).
   if (msg.type === "CONTINUE") {
     void dispatch({ type: "CONTINUE", run_id: msg.run_id }).then((panelState) =>
       sendResponse(panelState),

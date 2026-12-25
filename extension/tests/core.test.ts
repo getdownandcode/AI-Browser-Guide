@@ -1619,6 +1619,18 @@ test("reduceTask enforces docs/behavior.md transitions, Pause/Resume, Stop final
     }).effects,
     [],
   );
+
+  // Stale run_id on CONTINUE / USER_REPLY / CONFIRM is ignored cleanly.
+  const waiting = guided.nextState;
+  assert.deepEqual(reduceTask(waiting, { type: "CONTINUE", run_id: waiting.run_id - 1 }).effects, []);
+  assert.deepEqual(
+    reduceTask(waiting, { type: "USER_REPLY", run_id: waiting.run_id + 99, text: "stale" }).effects,
+    [],
+  );
+  assert.deepEqual(
+    reduceTask(waiting, { type: "CONFIRM", run_id: waiting.run_id - 1, decision: "approve" }).effects,
+    [],
+  );
 });
 
 test("Stop race aborts in-flight fetch, drops late response, and emits no cursor effect", async () => {
