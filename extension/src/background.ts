@@ -775,10 +775,30 @@ async function handleReinjectAndReadEffect(runId: number, tabId: number): Promis
     void dispatch({ type: "TAB_CLOSED", tab_id: tabId });
     return;
   }
-  if (currentState.run_id !== runId || currentState.status !== "waiting_user") return;
+  const current = (): boolean => currentState.run_id === runId &&
+    currentState.status === "waiting_user" && currentState.tab_id === tabId;
+  const readyToRead = (candidate: chrome.tabs.Tab): boolean =>
+    candidate.active && candidate.status !== "loading" && !candidate.pendingUrl &&
+    !isRestrictedUrl(candidate.url);
+  // Recovery may happen during an unrelated activation or an in-progress
+  // navigation. Keep the manual fallback available; Continue will wait for
+  // the committed active document instead of reading an outgoing one here.
+  if (!current() || !readyToRead(tab)) return;
   const pingResult = await pingTab(tab, runId);
-  if (pingResult !== "connected" || currentState.run_id !== runId) return;
-  await observeTab(tabId, runId, `s-${runId}-${currentState.step + 1}`);
+  if (pingResult !== "connected" || !current()) return;
+
+  const page = await identifyDocument(tabId);
+  if (!page || !current()) return;
+  const fresh = await chrome.tabs.get(tabId).catch(() => null);
+  if (!current()) return;
+  if (!fresh) {
+    void dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+    return;
+  }
+  if (!readyToRead(fresh) || fresh.url !== page.url) return;
+  // The observation refreshes the content script only. Its element IDs must
+  // never be rebound to the plan from before the restart, or sent to the model.
+  await observeTab(tabId, runId, `s-${runId}-${currentState.step + 1}`, page.id);
 }
 
 async function handleTestPing(runId: RunId): Promise<PingResult> {

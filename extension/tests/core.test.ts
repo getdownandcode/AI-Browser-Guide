@@ -2078,6 +2078,50 @@ test("WORKER_RESTART pauses running tasks without replay and re-reads waiting_us
   );
 });
 
+test("worker restart invalidates old Guide targets and Continue obtains fresh guidance", () => {
+  const oldAction = { snapshot_id: "s-old", action: "click" as const, element_id: 2 };
+  const waiting = {
+    ...INITIAL_TASK_SESSION,
+    task_id: "t-guide", tab_id: 10, run_id: 6, step: 1,
+    status: "waiting_user" as const, reason: "guide_action" as const,
+    pending_action: oldAction, amber_warning: true, message: "This may submit or pay. Check first.",
+  };
+  const recovered = reduceTask(waiting, { type: "WORKER_RESTART" });
+  const state = recovered.nextState;
+  assert.equal(state.status, "waiting_user");
+  assert.equal(state.reason, "guide_action");
+  assert.equal(state.run_id, 7);
+  assert.equal(state.pending_action, null);
+  assert.equal(state.pending_confirm, null);
+  assert.equal(state.amber_warning, false);
+  assert.match(state.message, /Press Continue to re-read/);
+  assert.deepEqual(recovered.effects.map((effect) => effect.type),
+    ["CLEAR_CURSOR", "PERSIST", "EMIT_STATE", "REINJECT_AND_READ"]);
+
+  const oldSignal = { type: "USER_ACTED" as const, run_id: 6, snapshot_id: oldAction.snapshot_id };
+  assert.deepEqual(reduceTask(state, oldSignal).effects, []);
+  assert.deepEqual(reduceTask(state, { ...oldSignal, run_id: 7 }).effects, []);
+  assert.deepEqual(reduceTask(state, { type: "CONTINUE", run_id: 6 }).effects, []);
+
+  const continued = reduceTask(state, { type: "CONTINUE", run_id: 7 });
+  assert.equal(continued.nextState.status, "running");
+  assert.equal(continued.nextState.run_id, 8);
+  assert.equal(continued.nextState.request_id, null);
+  assert.ok(continued.effects.some((effect) => effect.type === "REQUEST_STEP" && effect.run_id === 8));
+  const fresh = reduceTask(continued.nextState, {
+    type: "GUIDE_STEP", run_id: 8, step: 2,
+    action: { ...oldAction, snapshot_id: "s-fresh", element_id: 9 },
+    message: "Fresh target", amber_warning: false, log_entry: "Step 2",
+  });
+  assert.ok(fresh.effects.some((effect) => effect.type === "SHOW_GUIDE" && effect.action.snapshot_id === "s-fresh"));
+  assert.deepEqual(reduceTask(fresh.nextState, { ...oldSignal, run_id: 8 }).effects, []);
+  assert.equal(reduceTask(fresh.nextState, { ...oldSignal, run_id: 8, snapshot_id: "s-fresh" }).nextState.status, "running");
+
+  const question = reduceTask({ ...waiting, reason: "question", message: "What is the date?" },
+    { type: "WORKER_RESTART" });
+  assert.equal(question.nextState.message, "What is the date?", "a waiting question still needs its reply");
+});
+
 test("tab switch waits/resumes, popup follows openerTabId, tab close ends task, restricted URL pauses", () => {
   const running = {
     ...INITIAL_TASK_SESSION,

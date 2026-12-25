@@ -533,16 +533,26 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
         const nextRunId = state.run_id + 1;
         const effects: TaskEffect[] = [];
         if (state.tab_id !== null) {
-          effects.push({ type: "REINJECT_AND_READ", run_id: nextRunId, tab_id: state.tab_id });
+          // An old cursor or listener cannot be rebound to a new observation by
+          // element ID. Clear the live binding before any fresh read.
+          effects.push({ type: "CLEAR_CURSOR", tab_id: state.tab_id });
         }
         effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
+        if (state.tab_id !== null) {
+          effects.push({ type: "REINJECT_AND_READ", run_id: nextRunId, tab_id: state.tab_id });
+        }
+        const targetNeedsRefresh = state.reason === "guide_action" || state.reason === "safety";
         return {
           nextState: {
             ...state,
+            pending_action: null,
             pending_confirm: null,
-            ...(state.pending_confirm ? {
-              pending_action: null,
-              message: "Extension restarted. The confirmation was cleared; continue to re-read the page.",
+            ...(targetNeedsRefresh ? {
+              amber_warning: false,
+              last_error: null,
+              message: state.pending_confirm
+                ? "Extension restarted. The confirmation was cleared. Press Continue to re-read the page."
+                : "Extension restarted. Press Continue to re-read the page and refresh guidance.",
             } : {}),
             request_id: null,
             run_id: nextRunId,
