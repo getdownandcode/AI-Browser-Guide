@@ -36,11 +36,32 @@ type StateUpdatedMessage = Extract<WorkerToPanelMessage, { type: "STATE_UPDATED"
 let currentState: TaskSessionState = INITIAL_TASK_SESSION;
 let activeFetchAbort: AbortController | null = null;
 let loadedFromSession = false;
+let startupRecoveryPromise: Promise<void> | null = null;
 
 // Clicking the toolbar icon opens the React side panel.
 chrome.sidePanel
   .setPanelBehavior({ openPanelOnActionClick: true })
   .catch((error) => console.error("Failed to set side panel behavior:", error));
+
+// Recover task state once on service worker startup (never replays actions).
+void recoverOnStartup();
+
+async function recoverOnStartup(): Promise<void> {
+  if (!startupRecoveryPromise) {
+    startupRecoveryPromise = (async () => {
+      await ensureStateLoaded();
+      if (currentState.status === "running" || currentState.status === "waiting_user") {
+        // Run directly (not via dispatch) so dispatch can safely await recoverOnStartup().
+        const { nextState, effects } = reduceTask(currentState, { type: "WORKER_RESTART" });
+        currentState = nextState;
+        for (const effect of effects) {
+          await runEffect(effect);
+        }
+      }
+    })();
+  }
+  await startupRecoveryPromise;
+}
 
 function toPanelMessage(state: TaskSessionState): StateUpdatedMessage {
   return {
@@ -109,7 +130,7 @@ async function sendEndTask(
 }
 
 async function dispatch(event: TaskEvent): Promise<StateUpdatedMessage> {
-  await ensureStateLoaded();
+  await recoverOnStartup();
   const { nextState, effects } = reduceTask(currentState, event);
   currentState = nextState;
 
@@ -125,7 +146,10 @@ async function runEffect(effect: TaskEffect): Promise<void> {
       abortInFlightFetch();
       return;
     case "CLEAR_CURSOR":
-      await sendClearCursor(currentState.tab_id, currentState.run_id);
+      await sendClearCursor(effect.tab_id ?? currentState.tab_id, currentState.run_id);
+      return;
+    case "REINJECT_AND_READ":
+      await handleReinjectAndReadEffect(effect.run_id, effect.tab_id);
       return;
     case "PERSIST":
       await persistSession(currentState);
@@ -489,16 +513,22 @@ async function handleShowGuideEffect(
     );
   });
   if (occluded && currentState.run_id === runId && currentState.status === "waiting_user") {
-    currentState = {
-      ...currentState,
-      amber_warning: true,
-      last_error: "occluded",
-      message: "Target element is covered by another element.",
-      ui_log: [...currentState.ui_log, "Target element is occluded"],
-    };
-    await persistSession(currentState);
-    emitPanelState(currentState);
+    await dispatch({ type: "GUIDE_OCCLUDED", run_id: runId });
   }
+}
+
+async function handleReinjectAndReadEffect(runId: number, tabId: number): Promise<void> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+    return;
+  }
+  if (currentState.run_id !== runId || currentState.status !== "waiting_user") return;
+  const pingResult = await pingTab(tab, runId);
+  if (pingResult !== "connected" || currentState.run_id !== runId) return;
+  await observeTab(tabId, runId, `s-${runId}-${currentState.step + 1}`);
 }
 
 async function handleTestPing(runId: RunId): Promise<PingResult> {
@@ -538,6 +568,34 @@ async function handleTestObserve(
   return { result: "connected", count: counts.count, omitted_count: counts.omitted_count };
 }
 
+// Browser tab lifecycle listeners (registered synchronously for MV3 wakeups).
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  void recoverOnStartup().then(() => dispatch({ type: "TAB_SWITCHED", active_tab_id: tabId }));
+});
+
+chrome.tabs.onCreated.addListener((tab) => {
+  if (tab.id === undefined || tab.openerTabId === undefined) return;
+  void recoverOnStartup().then(() =>
+    dispatch({ type: "TAB_CREATED", tab_id: tab.id as number, opener_tab_id: tab.openerTabId as number }),
+  );
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void recoverOnStartup().then(() => dispatch({ type: "TAB_CLOSED", tab_id: tabId }));
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const nextUrl = changeInfo.url ?? (changeInfo.status === "loading" ? tab.url : undefined);
+  if (!nextUrl) return;
+  void recoverOnStartup().then(() =>
+    dispatch({
+      type: "TAB_NAVIGATED",
+      tab_id: tabId,
+      is_restricted: isRestrictedUrl(nextUrl),
+    }),
+  );
+});
+
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   // Reject privileged Panel->Worker messages sent from a content script or another extension.
   if (!isTrustedExtensionSender(sender, chrome.runtime.id)) {
@@ -552,7 +610,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   const msg = result.message;
 
   if (msg.type === "GET_STATE") {
-    void ensureStateLoaded().then((state) => sendResponse(toPanelMessage(state)));
+    void recoverOnStartup().then(() => sendResponse(toPanelMessage(currentState)));
     return true;
   }
 

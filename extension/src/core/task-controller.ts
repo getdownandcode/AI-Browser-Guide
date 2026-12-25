@@ -17,6 +17,8 @@ import type {
 export interface TaskSessionState {
   task_id: string | null;
   tab_id: number | null;
+  tab_stack: number[];
+  waiting_for_tab_focus: boolean;
   goal: string | null;
   mode: Mode;
   status: TaskStatus;
@@ -40,7 +42,8 @@ export type TaskEffect =
   | { type: "PERSIST" }
   | { type: "EMIT_STATE" }
   | { type: "ABORT_FETCH" }
-  | { type: "CLEAR_CURSOR" }
+  | { type: "CLEAR_CURSOR"; tab_id?: number | null }
+  | { type: "REINJECT_AND_READ"; run_id: number; tab_id: number }
   | { type: "CREATE_TASK"; run_id: number; goal: string; mode: Mode }
   | { type: "REQUEST_STEP"; run_id: number; mode: Mode }
   | { type: "SHOW_GUIDE"; run_id: number; action: Action; amber_warning: boolean }
@@ -66,6 +69,7 @@ export type TaskEvent =
       log_entry: string;
       last_error?: string | null;
     }
+  | { type: "GUIDE_OCCLUDED"; run_id: number }
   | { type: "ASK_USER"; run_id: number; step: number; message: string; log_entry: string }
   | {
       type: "SAFETY_STOP";
@@ -83,6 +87,11 @@ export type TaskEvent =
   | { type: "PAUSE" }
   | { type: "RESUME" }
   | { type: "STOP" }
+  | { type: "WORKER_RESTART" }
+  | { type: "TAB_SWITCHED"; active_tab_id: number }
+  | { type: "TAB_CREATED"; tab_id: number; opener_tab_id: number }
+  | { type: "TAB_CLOSED"; tab_id: number }
+  | { type: "TAB_NAVIGATED"; tab_id: number; is_restricted: boolean }
   | { type: "RESTRICTED_PAGE"; run_id: number }
   | { type: "RATE_LIMITED"; run_id: number; retry_after_seconds: number | null }
   | { type: "COMPLETE"; run_id: number; step?: number; message: string; log_entry: string }
@@ -103,6 +112,8 @@ export interface ReduceResult {
 export const INITIAL_TASK_SESSION: TaskSessionState = {
   task_id: null,
   tab_id: null,
+  tab_stack: [],
+  waiting_for_tab_focus: false,
   goal: null,
   mode: "guide",
   status: "idle",
@@ -151,7 +162,15 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
       };
       const effects: TaskEffect[] = [];
       if (isActiveStatus(state.status)) {
-        effects.push({ type: "ABORT_FETCH" }, { type: "CLEAR_CURSOR" });
+        effects.push({ type: "ABORT_FETCH" }, { type: "CLEAR_CURSOR", tab_id: state.tab_id });
+        if (state.task_id) {
+          effects.push({
+            type: "END_TASK",
+            task_id: state.task_id,
+            status: "stopped",
+            failure_reason: null,
+          });
+        }
       }
       effects.push(
         { type: "PERSIST" },
@@ -215,6 +234,20 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           { type: "PERSIST" },
           { type: "EMIT_STATE" },
         ],
+      };
+    }
+
+    case "GUIDE_OCCLUDED": {
+      if (state.status !== "waiting_user" || event.run_id !== state.run_id) return noop(state);
+      return {
+        nextState: {
+          ...state,
+          amber_warning: true,
+          last_error: "occluded",
+          message: "Target element is covered by another element.",
+          ui_log: appendLog(state.ui_log, "Target element is occluded"),
+        },
+        effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
       };
     }
 
@@ -401,6 +434,189 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           { type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode },
         ],
       };
+    }
+
+    case "WORKER_RESTART": {
+      if (state.status === "running") {
+        const nextRunId = state.run_id + 1;
+        return {
+          nextState: {
+            ...state,
+            status: "paused",
+            reason: null,
+            pause_reason: "worker_restart",
+            amber_warning: false,
+            pending_confirm: null,
+            request_id: null,
+            waiting_for_tab_focus: false,
+            run_id: nextRunId,
+            message: "Extension restarted. Press Resume to re-read the page.",
+            ui_log: appendLog(state.ui_log, "Paused: worker_restart"),
+          },
+          effects: [
+            { type: "ABORT_FETCH" },
+            { type: "CLEAR_CURSOR", tab_id: state.tab_id },
+            { type: "PERSIST" },
+            { type: "EMIT_STATE" },
+          ],
+        };
+      }
+      if (state.status === "waiting_user") {
+        const nextRunId = state.run_id + 1;
+        const effects: TaskEffect[] = [];
+        if (state.tab_id !== null) {
+          effects.push({ type: "REINJECT_AND_READ", run_id: nextRunId, tab_id: state.tab_id });
+        }
+        effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
+        return {
+          nextState: {
+            ...state,
+            pending_confirm: null,
+            request_id: null,
+            run_id: nextRunId,
+          },
+          effects,
+        };
+      }
+      return noop(state);
+    }
+
+    case "TAB_SWITCHED": {
+      if (state.status !== "running" || state.tab_id === null) return noop(state);
+      if (event.active_tab_id !== state.tab_id) {
+        if (state.waiting_for_tab_focus) return noop(state);
+        const nextRunId = state.run_id + 1;
+        return {
+          nextState: {
+            ...state,
+            waiting_for_tab_focus: true,
+            request_id: null,
+            run_id: nextRunId,
+            message: "Waiting for the task tab to become active…",
+          },
+          effects: [{ type: "ABORT_FETCH" }, { type: "PERSIST" }, { type: "EMIT_STATE" }],
+        };
+      }
+      if (!state.waiting_for_tab_focus) return noop(state);
+      const nextRunId = state.run_id + 1;
+      return {
+        nextState: {
+          ...state,
+          waiting_for_tab_focus: false,
+          request_id: null,
+          run_id: nextRunId,
+          message: "Continuing on task tab…",
+        },
+        effects: [
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
+          { type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode },
+        ],
+      };
+    }
+
+    case "TAB_CREATED": {
+      if (!isActiveStatus(state.status) || state.tab_id === null) return noop(state);
+      if (event.opener_tab_id !== state.tab_id) return noop(state);
+      const nextRunId = state.run_id + 1;
+      const oldTabId = state.tab_id;
+      const effects: TaskEffect[] = [{ type: "CLEAR_CURSOR", tab_id: oldTabId }];
+      if (state.status === "running") {
+        effects.unshift({ type: "ABORT_FETCH" });
+      }
+      effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
+      if (state.status === "running") {
+        effects.push({ type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode });
+      }
+      return {
+        nextState: {
+          ...state,
+          tab_id: event.tab_id,
+          tab_stack: [...state.tab_stack, oldTabId],
+          waiting_for_tab_focus: false,
+          request_id: null,
+          run_id: nextRunId,
+          ui_log: appendLog(state.ui_log, "Switched to popup tab"),
+        },
+        effects,
+      };
+    }
+
+    case "TAB_CLOSED": {
+      if (!isActiveStatus(state.status) || state.tab_id === null) return noop(state);
+      if (event.tab_id !== state.tab_id) {
+        if (!state.tab_stack.includes(event.tab_id)) return noop(state);
+        return {
+          nextState: {
+            ...state,
+            tab_stack: state.tab_stack.filter((id) => id !== event.tab_id),
+          },
+          effects: [{ type: "PERSIST" }],
+        };
+      }
+      if (state.tab_stack.length > 0) {
+        const openerTabId = state.tab_stack[state.tab_stack.length - 1];
+        const remainingStack = state.tab_stack.slice(0, -1);
+        const nextRunId = state.run_id + 1;
+        const effects: TaskEffect[] = [];
+        if (state.status === "running") {
+          effects.push({ type: "ABORT_FETCH" });
+        }
+        effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
+        if (state.status === "running") {
+          effects.push({ type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode });
+        }
+        return {
+          nextState: {
+            ...state,
+            tab_id: openerTabId,
+            tab_stack: remainingStack,
+            waiting_for_tab_focus: false,
+            request_id: null,
+            run_id: nextRunId,
+            ui_log: appendLog(state.ui_log, "Popup closed — returned to opener tab"),
+          },
+          effects,
+        };
+      }
+      const nextRunId = state.run_id + 1;
+      const effects: TaskEffect[] = [{ type: "ABORT_FETCH" }];
+      if (state.task_id) {
+        effects.push({
+          type: "END_TASK",
+          task_id: state.task_id,
+          status: "failed",
+          failure_reason: "tab_closed",
+        });
+      }
+      effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
+      return {
+        nextState: {
+          ...state,
+          tab_id: null,
+          tab_stack: [],
+          waiting_for_tab_focus: false,
+          status: "failed",
+          reason: null,
+          pause_reason: null,
+          amber_warning: false,
+          pending_action: null,
+          pending_confirm: null,
+          request_id: null,
+          run_id: nextRunId,
+          last_error: "tab_closed",
+          message: "Task tab was closed.",
+          ui_log: appendLog(state.ui_log, "Failed: tab_closed"),
+        },
+        effects,
+      };
+    }
+
+    case "TAB_NAVIGATED": {
+      if (state.status !== "running" || event.tab_id !== state.tab_id || !event.is_restricted) {
+        return noop(state);
+      }
+      return reduceTask(state, { type: "RESTRICTED_PAGE", run_id: state.run_id });
     }
 
     case "RESTRICTED_PAGE": {
