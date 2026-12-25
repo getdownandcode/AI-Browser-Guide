@@ -1793,7 +1793,7 @@ test("Confirm cannot proceed before validation, and a stale result discards and 
   const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
   const running = {
     ...INITIAL_TASK_SESSION, status: "running" as const, run_id: 7, tab_id: 90,
-    mode: "do" as const, last_error: "stale_snapshot",
+    mode: "do" as const, last_error: "stale_snapshot", task_id: "t-confirm",
   };
   const action = { snapshot_id: "s7", action: "click" as const, element_id: 2 };
   const { nextState: waiting } = reduceTask(running, {
@@ -1831,7 +1831,7 @@ test("leaving the task tab discards a pending Confirm and re-reads only after fo
   const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
   const waiting = {
     ...INITIAL_TASK_SESSION, status: "waiting_user" as const, reason: "safety" as const, run_id: 7,
-    tab_id: 90, mode: "do" as const, pending_confirm: binding,
+    tab_id: 90, mode: "do" as const, pending_confirm: binding, task_id: "t-confirm",
     pending_action: { snapshot_id: "s7", action: "click" as const, element_id: 2 },
   };
   const checked = { type: "CONFIRM_TARGET_CHECKED", binding, valid: true, tab_active: true } as const;
@@ -2120,6 +2120,83 @@ test("worker restart invalidates old Guide targets and Continue obtains fresh gu
   const question = reduceTask({ ...waiting, reason: "question", message: "What is the date?" },
     { type: "WORKER_RESTART" });
   assert.equal(question.nextState.message, "What is the date?", "a waiting question still needs its reply");
+});
+
+test("interrupted task creation restarts from CREATE_TASK on resume, focus return, and popup changes", () => {
+  const start = reduceTask(INITIAL_TASK_SESSION, { type: "START", goal: "Find bus", mode: "guide", tab_id: 1 });
+  const work = (effects) => effects.filter((effect) => effect.type === "CREATE_TASK" || effect.type === "REQUEST_STEP");
+  const expectCreate = (result, tabId = 1) => {
+    assert.equal(result.nextState.tab_id, tabId);
+    assert.equal(result.nextState.task_id, null);
+    assert.deepEqual(work(result.effects), [{
+      type: "CREATE_TASK", run_id: result.nextState.run_id, goal: "Find bus", mode: result.nextState.mode,
+    }]);
+  };
+  expectCreate(start);
+
+  const paused = reduceTask(start.nextState, { type: "PAUSE" });
+  assert.deepEqual(work(paused.effects), []);
+  expectCreate(reduceTask(paused.nextState, { type: "RESUME" }));
+
+  const restarted = reduceTask(start.nextState, { type: "WORKER_RESTART" });
+  assert.equal(restarted.nextState.status, "paused");
+  assert.deepEqual(work(restarted.effects), []);
+  expectCreate(reduceTask(restarted.nextState, { type: "RESUME" }));
+
+  const away = reduceTask(start.nextState, { type: "TAB_SWITCHED", active_tab_id: 99 });
+  assert.deepEqual(work(away.effects), []);
+  const back = reduceTask(away.nextState, { type: "TAB_SWITCHED", active_tab_id: 1 });
+  expectCreate(back);
+  assert.deepEqual(work(reduceTask(back.nextState, { type: "TAB_SWITCHED", active_tab_id: 1 }).effects), []);
+
+  // Pausing away from the task tab cannot create until focus returns, and
+  // focus changes while paused never start work by themselves.
+  const pausedAway = reduceTask(away.nextState, { type: "PAUSE" });
+  const resumedAway = reduceTask(pausedAway.nextState, { type: "RESUME" });
+  assert.equal(resumedAway.nextState.waiting_for_tab_focus, true);
+  assert.deepEqual(work(resumedAway.effects), []);
+  expectCreate(reduceTask(resumedAway.nextState, { type: "TAB_SWITCHED", active_tab_id: 1 }));
+  const returnedWhilePaused = reduceTask(pausedAway.nextState, { type: "TAB_SWITCHED", active_tab_id: 1 });
+  assert.deepEqual(work(returnedWhilePaused.effects), []);
+  expectCreate(reduceTask(returnedWhilePaused.nextState, { type: "RESUME" }));
+
+  const popup = reduceTask(start.nextState, { type: "TAB_CREATED", tab_id: 2, opener_tab_id: 1 });
+  expectCreate(popup, 2);
+  expectCreate(reduceTask(popup.nextState, { type: "TAB_CLOSED", tab_id: 2 }));
+  const pausedPopup = reduceTask(paused.nextState, { type: "TAB_CREATED", tab_id: 2, opener_tab_id: 1 });
+  assert.deepEqual(work(pausedPopup.effects), []);
+  assert.deepEqual(work(reduceTask(pausedPopup.nextState, { type: "TAB_CLOSED", tab_id: 2 }).effects), []);
+
+  const stopped = reduceTask(start.nextState, { type: "STOP" });
+  for (const event of [
+    { type: "RESUME" },
+    { type: "TAB_SWITCHED", active_tab_id: 1 },
+    { type: "TAB_CREATED", tab_id: 2, opener_tab_id: 1 },
+  ] as const) assert.deepEqual(work(reduceTask(stopped.nextState, event).effects), []);
+});
+
+test("task creation claims only the current ID and ends known stale or competing replies", () => {
+  const started = reduceTask(INITIAL_TASK_SESSION, { type: "START", goal: "G", mode: "do", tab_id: 1 }).nextState;
+  const createdEvent = { type: "TASK_CREATED", run_id: started.run_id, task_id: "task-a" } as const;
+  const created = reduceTask(started, createdEvent);
+  assert.equal(created.nextState.task_id, "task-a");
+  assert.deepEqual(created.effects.filter((effect) => effect.type === "REQUEST_STEP"), [
+    { type: "REQUEST_STEP", run_id: started.run_id, mode: "do" },
+  ]);
+  assert.deepEqual(reduceTask(created.nextState, createdEvent).effects, []);
+  const competing = reduceTask(created.nextState, { ...createdEvent, task_id: "task-b" });
+  assert.equal(competing.nextState, created.nextState);
+  assert.deepEqual(competing.effects, [{ type: "END_TASK", task_id: "task-b", status: "stopped", failure_reason: null }]);
+
+  for (const event of [
+    { type: "STOP" }, { type: "PAUSE" }, { type: "WORKER_RESTART" },
+    { type: "TAB_SWITCHED", active_tab_id: 99 }, { type: "TAB_CREATED", tab_id: 2, opener_tab_id: 1 },
+  ] as const) {
+    const interrupted = reduceTask(started, event).nextState;
+    const stale = reduceTask(interrupted, createdEvent);
+    assert.equal(stale.nextState, interrupted);
+    assert.deepEqual(stale.effects, [{ type: "END_TASK", task_id: "task-a", status: "stopped", failure_reason: null }]);
+  }
 });
 
 test("tab switch waits/resumes, popup follows openerTabId, tab close ends task, restricted URL pauses", () => {

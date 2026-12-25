@@ -43,6 +43,7 @@ type StateUpdatedMessage = Extract<WorkerToPanelMessage, { type: "STATE_UPDATED"
 let currentState: TaskSessionState = INITIAL_TASK_SESSION;
 let activeFetchAbort: AbortController | null = null;
 let activeNavigationWait: AbortController | null = null;
+let creatingRunId: RunId | null = null;
 // Only a genuine Guide step accepts page signals; GUIDE also renders Do warnings.
 let activeGuide: { runId: RunId; tabId: number; snapshotId: string } | null = null;
 let loadedFromSession = false;
@@ -434,72 +435,105 @@ function failRun(
 
 async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): Promise<void> {
   const tabId = currentState.tab_id;
-  if (tabId === null) {
-    await failRun(runId, "unsupported_page", null, "Open a normal http(s) page first.", "Open a normal http(s) page first.");
-    return;
-  }
-
-  let tab: chrome.tabs.Tab;
+  const current = (): boolean => !isRunStale(runId) &&
+    currentState.tab_id === tabId && currentState.task_id === null && !currentState.waiting_for_tab_focus;
+  if (!current() || creatingRunId === runId) return;
+  creatingRunId = runId;
   try {
-    tab = await chrome.tabs.get(tabId);
-  } catch {
-    await failRun(runId, "tab_closed", "tab_closed", "Task tab was closed.", "Task tab was closed.");
-    return;
-  }
-  if (isRunStale(runId)) return;
-
-  const pingResult = await pingTab(tab, runId);
-  if (isRunStale(runId)) return;
-  if (pingResult !== "connected") {
-    await failRun(
-      runId,
-      pingResult,
-      null,
-      pingResult === "unsupported_page"
-        ? "This page is restricted (unsupported_page)."
-        : "Could not reach the page (injection_failed). Reload the tab and try again.",
-    );
-    return;
-  }
-
-  abortInFlightFetch();
-  const controller = new AbortController();
-  activeFetchAbort = controller;
-
-  let taskId: string;
-  try {
-    const resp = await fetch(`${BACKEND_URL}/tasks`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ goal, mode, profile_keys: [] }),
-      signal: controller.signal,
-    });
-    if (isRunStale(runId) || controller.signal.aborted) return;
-    if (!resp.ok) {
-      await failRun(runId, "backend_error", "backend_error", `Backend /tasks returned HTTP ${resp.status}.`, `Failed: backend_error (${resp.status})`);
+    if (tabId === null || !goal.trim()) {
+      await failRun(runId, "unsupported_page", null,
+        tabId === null ? "Open a normal http(s) page first." : "Task goal is missing. Start a new task.");
       return;
     }
-    const data = (await resp.json()) as { task_id?: unknown };
-    if (typeof data.task_id === "string" && data.task_id && (isRunStale(runId) || controller.signal.aborted)) {
-      void sendEndTask(data.task_id, "stopped", null);
+    const defer = async (): Promise<void> => {
+      await dispatch({ type: "TAB_SWITCHED", active_tab_id: -1 });
+      // The tab may have regained focus before our deferral was committed.
+      const waiting = () => currentState.tab_id === tabId && currentState.run_id === runId + 1 &&
+        currentState.status === "running" && currentState.waiting_for_tab_focus;
+      if (!waiting()) return;
+      const fresh = await chrome.tabs.get(tabId).catch(() => null);
+      if (!waiting()) return;
+      if (!fresh) await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      else if (fresh.active) await dispatch({ type: "TAB_SWITCHED", active_tab_id: tabId });
+    };
+    const fetched = await chrome.tabs.get(tabId).catch(() => null);
+    if (!current()) return;
+    if (!fetched) {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
       return;
     }
-    if (isRunStale(runId) || controller.signal.aborted) return;
-    if (typeof data.task_id !== "string" || !data.task_id) {
-      await failRun(runId, "backend_error", "backend_error", "Backend /tasks returned an invalid task_id.");
+    if (!fetched.active) return await defer();
+    const loading = new AbortController();
+    activeNavigationWait = loading;
+    const navigation = await waitForTabLoad(fetched, loading.signal);
+    if (activeNavigationWait === loading) activeNavigationWait = null;
+    if (!current() || navigation.kind === "cancelled") return;
+    if (navigation.kind === "closed") {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
       return;
     }
-    taskId = data.task_id;
-  } catch (error) {
-    if (isRunStale(runId) || controller.signal.aborted) return;
-    console.error("Failed to create task:", error);
-    await failRun(runId, "backend_error", "backend_error", "Could not reach backend at http://127.0.0.1:8000.");
-    return;
+    if (navigation.kind === "timeout") {
+      await failRun(runId, "timeout", null, "Page navigation has not finished. Wait for the page to open, then restart the task.");
+      return;
+    }
+    if (!navigation.tab.active) return await defer();
+    const pingResult = await pingTab(navigation.tab, runId);
+    if (!current()) return;
+
+    const fresh = await chrome.tabs.get(tabId).catch(() => null);
+    if (!current()) return;
+    if (!fresh) {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      return;
+    }
+    if (!fresh.active) return await defer();
+    if (pingResult !== "connected") {
+      await failRun(
+        runId,
+        pingResult,
+        null,
+        pingResult === "unsupported_page"
+          ? "This page is restricted (unsupported_page)."
+          : "Could not reach the page (injection_failed). Reload the tab and try again.",
+      );
+      return;
+    }
+
+    abortInFlightFetch();
+    const controller = new AbortController();
+    activeFetchAbort = controller;
+    let taskId: string;
+    try {
+      const resp = await fetch(`${BACKEND_URL}/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ goal, mode, profile_keys: [] }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        if (current()) await failRun(runId, "backend_error", "backend_error", `Backend /tasks returned HTTP ${resp.status}.`, `Failed: backend_error (${resp.status})`);
+        return;
+      }
+      // Even a stale successful response may contain a task ID to clean up.
+      // The reducer claims it only if the corresponding run is still current.
+      const data = (await resp.json()) as { task_id?: unknown };
+      if (typeof data.task_id !== "string" || !data.task_id) {
+        if (current()) await failRun(runId, "backend_error", "backend_error", "Backend /tasks returned an invalid task_id.");
+        return;
+      }
+      taskId = data.task_id;
+    } catch (error) {
+      if (!current() || controller.signal.aborted) return;
+      console.error("Failed to create task:", error);
+      await failRun(runId, "backend_error", "backend_error", "Could not reach backend at http://127.0.0.1:8000.");
+      return;
+    } finally {
+      if (activeFetchAbort === controller) activeFetchAbort = null;
+    }
+    await dispatch({ type: "TASK_CREATED", run_id: runId, task_id: taskId });
   } finally {
-    if (activeFetchAbort === controller) activeFetchAbort = null;
+    if (creatingRunId === runId) creatingRunId = null;
   }
-
-  await dispatch({ type: "TASK_CREATED", run_id: runId, task_id: taskId });
 }
 
 async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void> {

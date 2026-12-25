@@ -147,6 +147,18 @@ function noop(state: TaskSessionState): ReduceResult {
   return { nextState: state, effects: [] };
 }
 
+/** A run can be interrupted before /tasks assigned an ID. Always restart at the right seam. */
+function createOrRead(
+  state: TaskSessionState,
+  runId: number,
+  waitForFocus = state.waiting_for_tab_focus,
+): TaskEffect[] {
+  if (waitForFocus) return [];
+  return state.task_id === null
+    ? [{ type: "CREATE_TASK", run_id: runId, goal: state.goal ?? "", mode: state.mode }]
+    : [{ type: "REQUEST_STEP", run_id: runId, mode: state.mode }];
+}
+
 function discardConfirm(state: TaskSessionState, waitForFocus = false): ReduceResult {
   const runId = state.run_id + 1;
   const message = waitForFocus
@@ -170,7 +182,7 @@ function discardConfirm(state: TaskSessionState, waitForFocus = false): ReduceRe
     },
     effects: [
       { type: "CLEAR_CURSOR" }, { type: "PERSIST" }, { type: "EMIT_STATE" },
-      ...(!waitForFocus ? [{ type: "REQUEST_STEP", run_id: runId, mode: state.mode } as const] : []),
+      ...createOrRead(state, runId, waitForFocus),
     ],
   };
 }
@@ -206,7 +218,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
       effects.push(
         { type: "PERSIST" },
         { type: "EMIT_STATE" },
-        { type: "CREATE_TASK", run_id: nextRunId, goal: event.goal, mode: event.mode },
+        ...createOrRead(nextState, nextRunId),
       );
       return { nextState, effects };
     }
@@ -220,7 +232,17 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
     }
 
     case "TASK_CREATED": {
-      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      // Duplicate delivery of the already-assigned ID must not launch a second step.
+      if (state.task_id === event.task_id) return noop(state);
+      // Creation is non-idempotent on the backend; end any known, unclaimed ID
+      // rather than attach an outdated reply to a different run or task.
+      if (state.status !== "running" || event.run_id !== state.run_id ||
+          state.waiting_for_tab_focus || state.task_id !== null) {
+        return {
+          nextState: state,
+          effects: [{ type: "END_TASK", task_id: event.task_id, status: "stopped", failure_reason: null }],
+        };
+      }
       return {
         nextState: { ...state, task_id: event.task_id },
         effects: [
@@ -368,9 +390,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           { type: "CLEAR_CURSOR", tab_id: state.tab_id, run_id: state.run_id },
           { type: "PERSIST" },
           { type: "EMIT_STATE" },
-          ...(state.waiting_for_tab_focus ? [] : [
-            { type: "REQUEST_STEP" as const, run_id: nextRunId, mode: state.mode },
-          ]),
+          ...createOrRead(state, nextRunId),
         ],
       };
     }
@@ -429,7 +449,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           { type: "CLEAR_CURSOR" },
           { type: "PERSIST" },
           { type: "EMIT_STATE" },
-          { type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode },
+          ...createOrRead(state, nextRunId),
         ],
       };
     }
@@ -493,13 +513,13 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           request_id: null,
           last_error: null,
           run_id: nextRunId,
-          message: "Resuming…",
+          message: state.waiting_for_tab_focus ? "Waiting for the task tab to become active…" : "Resuming…",
           ui_log: appendLog(state.ui_log, "Resumed"),
         },
         effects: [
           { type: "PERSIST" },
           { type: "EMIT_STATE" },
-          { type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode },
+          ...createOrRead(state, nextRunId),
         ],
       };
     }
@@ -565,6 +585,14 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
 
     case "TAB_SWITCHED": {
       if (state.tab_id === null) return noop(state);
+      if (state.status === "paused") {
+        const away = event.active_tab_id !== state.tab_id;
+        if (away === state.waiting_for_tab_focus) return noop(state);
+        return {
+          nextState: { ...state, waiting_for_tab_focus: away },
+          effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
+        };
+      }
       if (state.status === "waiting_user" && state.pending_confirm &&
           event.active_tab_id !== state.tab_id) return discardConfirm(state, true);
       if (state.status === "waiting_user" && state.reason === "guide_action") {
@@ -608,7 +636,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
         effects: [
           { type: "PERSIST" },
           { type: "EMIT_STATE" },
-          { type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode },
+          ...createOrRead(state, nextRunId, false),
         ],
       };
     }
@@ -639,7 +667,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
       }
       effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
       if (state.status === "running" || replanGuide) {
-        effects.push({ type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode });
+        effects.push(...createOrRead(state, nextRunId, false));
       }
       return {
         nextState: {
@@ -694,7 +722,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
         }
         effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
         if (state.status === "running" || replanGuide) {
-          effects.push({ type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode });
+          effects.push(...createOrRead(state, nextRunId, false));
         }
         return {
           nextState: {
@@ -767,9 +795,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
         { type: "PERSIST" },
         { type: "EMIT_STATE" },
       ];
-      if (!state.waiting_for_tab_focus) {
-        effects.push({ type: "REQUEST_STEP", run_id: runId, mode: state.mode });
-      }
+      effects.push(...createOrRead(state, runId));
       return {
         nextState: {
           ...state, run_id: runId, status: "running", reason: null, amber_warning: false,
