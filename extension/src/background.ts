@@ -1,5 +1,4 @@
 import type {
-  ContentToWorkerMessage,
   ObserveDebugResult,
   PingResult,
   RunId,
@@ -113,28 +112,36 @@ interface ObserveDebugReply {
   omitted_count: number;
 }
 
+interface ObserveDebugCounts {
+  count: number;
+  omitted_count: number;
+}
+
 let debugObserveSequence = 0;
 
 async function requestTestObserve(
   tabId: number,
   runId: RunId,
-): Promise<ContentToWorkerMessage | null> {
+): Promise<ObserveDebugCounts | null> {
   debugObserveSequence += 1;
   const observeMessage: WorkerToContentMessage = {
     type: "TEST_OBSERVE",
     run_id: runId,
     snapshot_id: `debug-${runId}-${debugObserveSequence}`,
   };
-  return sendToTabWithTimeout<ContentToWorkerMessage | null>(
+  return sendToTabWithTimeout<ObserveDebugCounts | null>(
     tabId,
     observeMessage,
     null,
     (response) => {
       const validated = validateMessageForRun(response, runId);
-      if (!validated.ok || validated.message.type !== "PAGE_STATE") {
+      if (!validated.ok || validated.message.type !== "TEST_OBSERVE_COUNT") {
         return null;
       }
-      return validated.message;
+      return {
+        count: validated.message.count,
+        omitted_count: validated.message.omitted_count,
+      };
     },
   );
 }
@@ -158,14 +165,14 @@ async function handleTestObserve(runId: RunId): Promise<ObserveDebugReply> {
     return failed(pingResult);
   }
 
-  const response = await requestTestObserve(tab.id, runId);
-  if (!response || response.type !== "PAGE_STATE") {
+  const counts = await requestTestObserve(tab.id, runId);
+  if (!counts) {
     return failed("observe_failed");
   }
   return {
     result: "connected",
-    count: response.page_state.elements.length,
-    omitted_count: response.page_state.omitted_count,
+    count: counts.count,
+    omitted_count: counts.omitted_count,
   };
 }
 

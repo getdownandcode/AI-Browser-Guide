@@ -1,9 +1,7 @@
 import type { ContentToWorkerMessage } from "./core/messages";
 import { isTrustedExtensionSender, validateMessage } from "./core/messages";
 import { observe, type ObserveResult } from "./core/page-observer";
-import {
-  highlightObservedElements,
-} from "./content-highlights";
+import { highlightObservedElements } from "./content-highlights";
 
 declare global {
   interface Window {
@@ -38,20 +36,10 @@ if (!window.__aiBrowserGuideContentLoaded) {
       sendResponse(pong);
     }
 
-    if (
-      result.message.type === "OBSERVE" ||
-      result.message.type === "TEST_OBSERVE"
-    ) {
-      const observed = observe(document, {
+    if (result.message.type === "OBSERVE") {
+      activeSnapshot = observe(document, {
         snapshotId: result.message.snapshot_id,
       });
-      activeSnapshot = observed;
-      if (result.message.type === "TEST_OBSERVE") {
-        highlightObservedElements(
-          activeSnapshot.pageState.elements,
-          activeSnapshot.elementMap,
-        );
-      }
       const pageStateMessage: ContentToWorkerMessage = {
         type: "PAGE_STATE",
         run_id: result.message.run_id,
@@ -59,6 +47,25 @@ if (!window.__aiBrowserGuideContentLoaded) {
         redaction_notes: activeSnapshot.redactions,
       };
       sendResponse(pageStateMessage);
+    }
+
+    if (result.message.type === "TEST_OBSERVE") {
+      const observed = observe(document, {
+        snapshotId: result.message.snapshot_id,
+      });
+      activeSnapshot = observed;
+      highlightObservedElements(
+        activeSnapshot.pageState.elements,
+        activeSnapshot.elementMap,
+      );
+      // Debug replies stay count-only; the full PageState contract is for OBSERVE.
+      const countMessage: ContentToWorkerMessage = {
+        type: "TEST_OBSERVE_COUNT",
+        run_id: result.message.run_id,
+        count: observed.pageState.elements.length,
+        omitted_count: observed.pageState.omitted_count,
+      };
+      sendResponse(countMessage);
     }
 
     return false;

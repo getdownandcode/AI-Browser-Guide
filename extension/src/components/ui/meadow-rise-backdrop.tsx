@@ -12,7 +12,7 @@ import {
   type MeadowPalette,
   type MeadowPreset,
   type MrfPaintOptions,
-} from "./meadow-rise-footer";
+} from "./meadow-rise-painting";
 
 /**
  * The painting engine positions its hills in a virtual 1000px landscape.

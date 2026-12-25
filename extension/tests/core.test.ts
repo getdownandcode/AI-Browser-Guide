@@ -168,6 +168,7 @@ test("validateMessage accepts valid messages from every channel", () => {
     { type: "PING", run_id: 1 },
     { type: "OBSERVE", snapshot_id: "s1", sticky_sensitive_ids: [2, 3], run_id: 1 },
     { type: "TEST_OBSERVE", snapshot_id: "s1", run_id: 1 },
+    { type: "TEST_OBSERVE_COUNT", count: 3, omitted_count: 1, run_id: 1 },
     { type: "GUIDE", snapshot_id: "s1", action, amber_warning: true, run_id: 1 },
     { type: "ACT", snapshot_id: "s1", action, resolved_value: null, run_id: 1 },
     { type: "CLEAR_CURSOR", run_id: 1 },
@@ -283,6 +284,9 @@ test("validateMessage rejects malformed payloads", () => {
     { ...validState, last_error: 42 },
     { type: "TEST_PING_RESULT", result: "ok", run_id: 1 },
     { type: "TEST_OBSERVE", snapshot_id: 5, run_id: 1 },
+    { type: "TEST_OBSERVE_COUNT", count: -1, omitted_count: 0, run_id: 1 },
+    { type: "TEST_OBSERVE_COUNT", count: 0, omitted_count: 1.5, run_id: 1 },
+    { type: "TEST_OBSERVE_COUNT", count: "0", omitted_count: 0, run_id: 1 },
     {
       type: "TEST_OBSERVE_RESULT",
       result: "ok",
@@ -581,6 +585,16 @@ test("isSensitiveValueText tokenizes camelCase, underscores, and hyphens", () =>
 const TEST_RECT = { width: 48, height: 24, top: 8, left: 8, right: 56, bottom: 32 };
 const ZERO_RECT = { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
 
+class FakeText {
+  constructor(value) {
+    this.nodeType = 3;
+    this.nodeValue = value;
+    this.ownerDocument = null;
+    this.parentNode = null;
+    this.nextSibling = null;
+  }
+}
+
 class FakeElement {
   constructor(tag, options = {}) {
     this.nodeType = 1;
@@ -594,18 +608,24 @@ class FakeElement {
     };
     this.rect = options.rect === undefined ? TEST_RECT : options.rect;
     this.type = options.type;
+    this.isModal = options.isModal ?? false;
     this.value = options.value;
     this.open = options.open ?? false;
     this.options = options.options;
     this.selectedOptions = options.selectedOptions;
     this.labels = options.labels;
     this.children = [];
+    this.childNodes = [];
     this.parentElement = null;
     this.parentNode = null;
     this.ownerDocument = null;
     this.shadowRoot = null;
     this.firstChild = null;
+    this.lastChild = null;
     this.nextSibling = null;
+    if (options.text !== undefined && options.text !== null) {
+      linkChild(this, new FakeText(String(options.text)));
+    }
   }
 
   getAttribute(name) {
@@ -626,8 +646,8 @@ class FakeElement {
     return this.rect ?? ZERO_RECT;
   }
 
-  matches() {
-    return false;
+  matches(selector) {
+    return selector === ":modal" && this.isModal;
   }
 
   getRootNode() {
@@ -639,13 +659,40 @@ class FakeElement {
   }
 }
 
+function linkChild(parent, child) {
+  const previous = parent.lastChild ?? null;
+  if (previous) previous.nextSibling = child;
+  else parent.firstChild = child;
+  parent.lastChild = child;
+  child.parentNode = parent;
+  parent.childNodes.push(child);
+  return child;
+}
+
+function collectFakeElements(root) {
+  const found = [];
+  const stack = [...(root.children ?? [])].reverse();
+  while (stack.length > 0) {
+    const element = stack.pop();
+    if (!element || element.nodeType !== 1) continue;
+    found.push(element);
+    const children = element.children ?? [];
+    for (let index = children.length - 1; index >= 0; index -= 1) {
+      stack.push(children[index]);
+    }
+  }
+  return found;
+}
+
 function createFakeDocument() {
-  return {
+  const doc = {
     nodeType: 9,
     URL: "https://example.com/form?x=1#frag",
     title: "Fake page",
     children: [],
+    childNodes: [],
     firstChild: null,
+    lastChild: null,
     documentElement: { clientWidth: 1024, clientHeight: 768 },
     defaultView: {
       innerWidth: 1024,
@@ -657,31 +704,45 @@ function createFakeDocument() {
       }),
     },
   };
+  doc.getElementById = (id) =>
+    collectFakeElements(doc).find((element) => element.getAttribute("id") === id) ??
+    null;
+  doc.querySelectorAll = (selector) => {
+    if (selector !== "label[for]") return [];
+    return collectFakeElements(doc).filter(
+      (element) =>
+        element.localName.toLowerCase() === "label" &&
+        element.hasAttribute("for"),
+    );
+  };
+  return doc;
 }
 
 function makeElement(doc, tag, options = {}) {
   const element = new FakeElement(tag, options);
   element.ownerDocument = doc;
+  for (const child of element.childNodes) child.ownerDocument = doc;
   return element;
 }
 
 function append(parent, child) {
   child.ownerDocument = parent.nodeType === 9 ? parent : parent.ownerDocument;
-  child.parentNode = parent;
   child.parentElement = parent.nodeType === 1 ? parent : null;
-  parent.children.push(child);
-  if (parent.firstChild === null) {
-    parent.firstChild = child;
-  } else {
-    parent.children[parent.children.length - 2].nextSibling = child;
-  }
+  linkChild(parent, child);
+  if (child.nodeType === 1) parent.children.push(child);
   return child;
+}
+
+function appendText(parent, value) {
+  const text = new FakeText(value);
+  text.ownerDocument = parent.nodeType === 9 ? parent : parent.ownerDocument;
+  return linkChild(parent, text);
 }
 
 test("observe lists hidden file inputs, skips ancestor opacity 0, and reports omitted_count", () => {
   const doc = createFakeDocument();
   const body = append(doc, makeElement(doc, "body"));
-  const dialog = append(body, makeElement(doc, "dialog", { open: true }));
+  const dialog = append(body, makeElement(doc, "dialog", { open: true, isModal: true }));
   const fileInput = append(
     dialog,
     makeElement(doc, "input", {
@@ -716,7 +777,7 @@ test("observe lists hidden file inputs, skips ancestor opacity 0, and reports om
   );
 });
 
-test("observe guards sensitive select values and keeps blank options", () => {
+test("observe never reads sensitive select value or options", () => {
   const doc = createFakeDocument();
   const body = append(doc, makeElement(doc, "body"));
   const blankOption = {
@@ -729,7 +790,7 @@ test("observe guards sensitive select values and keeps blank options", () => {
     textContent: "UPI",
     getAttribute: (name) => (name === "value" ? "UPI" : null),
   };
-  append(
+  const select = append(
     body,
     makeElement(doc, "select", {
       attrs: { "aria-label": "UPI PIN" },
@@ -737,6 +798,14 @@ test("observe guards sensitive select values and keeps blank options", () => {
       selectedOptions: [upiOption],
     }),
   );
+  for (const property of ["value", "options", "selectedOptions"]) {
+    Object.defineProperty(select, property, {
+      configurable: true,
+      get() {
+        throw new Error(`sensitive select ${property} read`);
+      },
+    });
+  }
 
   const state = observe(doc, { snapshotId: "s1" }).pageState;
   assert.equal(state.elements.length, 1);
@@ -744,6 +813,348 @@ test("observe guards sensitive select values and keeps blank options", () => {
   assert.equal(state.elements[0].tag, "select");
   assert.equal(state.elements[0].value, null);
   assert.equal(state.elements[0].filled, false);
-  assert.deepEqual(state.elements[0].options, ["", "UPI"]);
+  assert.equal(state.elements[0].options, null);
   assert.equal(state.elements[0].options_truncated, false);
+});
+
+test("observe classifies from full descriptors before reading values, text, or options", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  append(body, makeElement(doc, "p", { text: "Public copy" }));
+  const longLabel = `${"x".repeat(90)} password`;
+  const input = append(
+    body,
+    makeElement(doc, "input", {
+      type: "text",
+      attrs: { "aria-label": longLabel },
+    }),
+  );
+  const select = append(
+    body,
+    makeElement(doc, "select", {
+      attrs: { "aria-label": "UPI PIN" },
+    }),
+  );
+  const editor = append(
+    body,
+    makeElement(doc, "div", {
+      attrs: {
+        contenteditable: "",
+        "aria-label": "Password",
+        role: "textbox",
+      },
+    }),
+  );
+  const wrappedLabel = makeElement(doc, "label", {
+    text: `${"y".repeat(85)} password`,
+  });
+  const wrappedInput = append(
+    body,
+    makeElement(doc, "input", { type: "text", labels: [wrappedLabel] }),
+  );
+  for (const [element, properties] of [
+    [input, ["value"]],
+    [select, ["value", "options", "selectedOptions"]],
+    [editor, ["textContent"]],
+    [wrappedInput, ["value"]],
+  ]) {
+    for (const property of properties) {
+      Object.defineProperty(element, property, {
+        configurable: true,
+        get() {
+          throw new Error(`sensitive ${element.localName}.${property} read`);
+        },
+      });
+    }
+  }
+
+  const state = observe(doc, { snapshotId: "s1" }).pageState;
+  assert.equal(state.text, "Public copy");
+  assert.equal(state.elements.length, 4);
+  assert.equal(state.elements[0].label.length, MAX_LABEL_LENGTH);
+  assert.equal(state.elements[0].value, null);
+  assert.equal(state.elements[1].options, null);
+  assert.equal(state.elements[1].value, null);
+  assert.equal(state.elements[2].label, "Password");
+  assert.equal(state.elements[2].value, null);
+  assert.equal(state.elements[2].filled, false);
+  assert.equal(state.elements[3].label.length, MAX_LABEL_LENGTH);
+  assert.equal(state.elements[3].value, null);
+  assert.equal(state.elements[3].filled, false);
+});
+
+test("observe omits sensitive editable text from page text, headings, alerts, and outer editors", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  append(body, makeElement(doc, "p", { text: "Public copy" }));
+  const heading = append(body, makeElement(doc, "h2"));
+  append(heading, makeElement(doc, "span", { text: "Public heading" }));
+  const sensitiveAttrs = {
+    contenteditable: "",
+    "aria-label": "Password",
+    role: "textbox",
+  };
+  append(
+    heading,
+    makeElement(doc, "div", { attrs: sensitiveAttrs, text: "heading-secret" }),
+  );
+  const alert = append(body, makeElement(doc, "div", { attrs: { role: "alert" } }));
+  append(alert, makeElement(doc, "span", { text: "Public alert" }));
+  append(
+    alert,
+    makeElement(doc, "div", { attrs: sensitiveAttrs, text: "alert-secret" }),
+  );
+  const outer = append(
+    body,
+    makeElement(doc, "div", {
+      attrs: { contenteditable: "", "aria-label": "Notes", role: "textbox" },
+    }),
+  );
+  append(outer, makeElement(doc, "span", { text: "Public outer" }));
+  append(
+    outer,
+    makeElement(doc, "div", { attrs: sensitiveAttrs, text: "nested-secret" }),
+  );
+
+  const state = observe(doc, { snapshotId: "s1" }).pageState;
+  assert.deepEqual(state.headings, ["Public heading"]);
+  assert.deepEqual(state.alerts, ["Public alert"]);
+  assert.equal(state.text, "Public copy Public heading Public alert Public outer");
+  const notes = state.elements.find((element) => element.label === "Notes");
+  assert.ok(notes);
+  assert.equal(notes.value, "Public outer");
+  assert.equal(notes.filled, true);
+  const sensitiveEditors = state.elements.filter(
+    (element) => element.label === "Password",
+  );
+  assert.equal(sensitiveEditors.length, 3);
+  for (const editor of sensitiveEditors) {
+    assert.equal(editor.value, null);
+    assert.equal(editor.filled, false);
+  }
+  for (const secret of ["heading-secret", "alert-secret", "nested-secret"]) {
+    assert.equal(JSON.stringify(state).includes(secret), false);
+    assert.equal(state.text.includes(secret), false);
+  }
+});
+
+test("observe keeps combobox button captions and leaves sensitive editors unread", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  append(
+    body,
+    makeElement(doc, "button", {
+      attrs: { role: "combobox", "aria-expanded": "false" },
+      text: "Choose a date",
+    }),
+  );
+  append(
+    body,
+    makeElement(doc, "div", {
+      attrs: {
+        contenteditable: "",
+        "aria-label": "Password",
+        role: "textbox",
+      },
+      text: "do-not-read",
+    }),
+  );
+
+  const state = observe(doc, { snapshotId: "s1" }).pageState;
+  assert.equal(state.elements[0].role, "combobox");
+  assert.equal(state.elements[0].label, "Choose a date");
+  assert.equal(state.elements[0].expanded, false);
+  assert.equal(state.elements[1].label, "Password");
+  assert.equal(state.elements[1].value, null);
+  assert.equal(state.elements[1].filled, false);
+});
+
+test("observe reports an empty-value required select placeholder as unfilled", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  const placeholder = {
+    label: "Choose a country",
+    textContent: "Choose a country",
+    value: "",
+    getAttribute: (name) => (name === "value" ? "" : null),
+  };
+  append(
+    body,
+    makeElement(doc, "select", {
+      attrs: { "aria-label": "Country", required: "" },
+      options: [placeholder],
+      selectedOptions: [placeholder],
+    }),
+  );
+
+  const state = observe(doc, { snapshotId: "s1" }).pageState;
+  assert.equal(state.elements[0].label, "Country");
+  assert.equal(state.elements[0].required, true);
+  assert.equal(state.elements[0].filled, false);
+  assert.equal(state.elements[0].value, "Choose a country");
+});
+
+test("observe ranks open native and ARIA modals first but not modeless dialogs", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  append(body, makeElement(doc, "button", { text: "Outside" }));
+  const modeless = append(body, makeElement(doc, "dialog", { open: true }));
+  append(modeless, makeElement(doc, "button", { text: "Modeless" }));
+  const modal = append(body, makeElement(doc, "dialog", { open: true, isModal: true }));
+  append(modal, makeElement(doc, "button", { text: "Modal" }));
+  const ariaModal = append(
+    body,
+    makeElement(doc, "div", {
+      attrs: { role: "dialog", "aria-modal": "true" },
+    }),
+  );
+  append(ariaModal, makeElement(doc, "button", { text: "ARIA modal" }));
+
+  const labels = observe(doc, { snapshotId: "s1" }).pageState.elements.map(
+    (element) => element.label,
+  );
+  assert.deepEqual(labels, ["Modal", "ARIA modal", "Outside", "Modeless"]);
+});
+
+test("ARIA labels and fieldset legends skip editable and form-control subtrees", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+
+  const ariaSource = append(
+    body,
+    makeElement(doc, "span", { attrs: { id: "account-descriptor" } }),
+  );
+  append(ariaSource, makeElement(doc, "span", { text: "Account " }));
+  const ariaEditor = append(
+    ariaSource,
+    makeElement(doc, "span", {
+      attrs: { contenteditable: "", hidden: "" },
+      text: "aria-editor-secret",
+    }),
+  );
+  const ariaSelect = append(
+    ariaSource,
+    makeElement(doc, "select", {
+      attrs: { hidden: "" },
+      text: "aria-select-secret",
+    }),
+  );
+  append(ariaSource, makeElement(doc, "span", { text: " password" }));
+  for (const nested of [ariaEditor, ariaSelect]) {
+    for (const property of ["firstChild", "textContent"]) {
+      Object.defineProperty(nested, property, {
+        configurable: true,
+        get() {
+          throw new Error(`nested aria ${nested.localName}.${property} read`);
+        },
+      });
+    }
+  }
+  const accountInput = append(
+    body,
+    makeElement(doc, "input", {
+      type: "text",
+      attrs: { "aria-labelledby": "account-descriptor", id: "account-input" },
+    }),
+  );
+  Object.defineProperty(accountInput, "value", {
+    configurable: true,
+    get() {
+      throw new Error("sensitive account value read");
+    },
+  });
+
+  const fieldset = append(body, makeElement(doc, "fieldset"));
+  const legend = append(fieldset, makeElement(doc, "legend"));
+  append(legend, makeElement(doc, "span", { text: "Pay " }));
+  const legendEditor = append(
+    legend,
+    makeElement(doc, "span", {
+      attrs: { contenteditable: "", hidden: "" },
+      text: "legend-editor-secret",
+    }),
+  );
+  const legendTextarea = append(
+    legend,
+    makeElement(doc, "textarea", {
+      attrs: { hidden: "" },
+      text: "legend-textarea-secret",
+    }),
+  );
+  append(legend, makeElement(doc, "span", { text: " now" }));
+  for (const nested of [legendEditor, legendTextarea]) {
+    for (const property of ["firstChild", "textContent"]) {
+      Object.defineProperty(nested, property, {
+        configurable: true,
+        get() {
+          throw new Error(`nested legend ${nested.localName}.${property} read`);
+        },
+      });
+    }
+  }
+  const optionLabel = append(fieldset, makeElement(doc, "label", { text: "Yes" }));
+  const radio = append(
+    optionLabel,
+    makeElement(doc, "input", { type: "radio", attrs: { name: "payment-mode" } }),
+  );
+  assert.ok(radio);
+
+  const state = observe(doc, { snapshotId: "s1" }).pageState;
+  const account = state.elements.find(
+    (element) => element.label === "Account password",
+  );
+  assert.ok(account);
+  assert.equal(account.value, null);
+  assert.equal(account.filled, false);
+  const payment = state.elements.find(
+    (element) => element.label === "Pay now: Yes",
+  );
+  assert.ok(payment);
+  assert.equal(payment.tag, "input");
+  assert.equal(payment.input_type, "radio");
+  const serialized = JSON.stringify(state);
+  for (const secret of [
+    "aria-editor-secret",
+    "aria-select-secret",
+    "legend-editor-secret",
+    "legend-textarea-secret",
+  ]) {
+    assert.equal(serialized.includes(secret), false, `leaked ${secret}`);
+    assert.equal(state.text.includes(secret), false, `leaked ${secret} in text`);
+  }
+});
+
+test("visible text keeps inline adjacency and separates block content", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  const inlineButton = append(body, makeElement(doc, "button"));
+  append(inlineButton, makeElement(doc, "span", { display: "inline", text: "Proto" }));
+  append(inlineButton, makeElement(doc, "strong", { display: "inline", text: "type" }));
+
+  const spacedButton = append(body, makeElement(doc, "button"));
+  append(spacedButton, makeElement(doc, "span", { display: "inline", text: "Plan" }));
+  appendText(spacedButton, " ");
+  append(spacedButton, makeElement(doc, "span", { display: "inline", text: "type" }));
+
+  const blockButton = append(body, makeElement(doc, "button"));
+  append(blockButton, makeElement(doc, "span", { display: "block", text: "Line one" }));
+  append(blockButton, makeElement(doc, "span", { display: "block", text: "Line two" }));
+
+  const heading = append(body, makeElement(doc, "h2"));
+  append(heading, makeElement(doc, "span", { display: "inline", text: "Pro" }));
+  append(heading, makeElement(doc, "em", { display: "inline", text: "file" }));
+
+  const paragraph = append(body, makeElement(doc, "p"));
+  append(paragraph, makeElement(doc, "span", { display: "inline", text: "Proto" }));
+  append(paragraph, makeElement(doc, "strong", { display: "inline", text: "type" }));
+  appendText(paragraph, " ");
+  append(paragraph, makeElement(doc, "span", { display: "inline", text: "rocks" }));
+
+  const state = observe(doc, { snapshotId: "s1" }).pageState;
+  assert.deepEqual(
+    state.elements.map((element) => element.label),
+    ["Prototype", "Plan type", "Line one Line two"],
+  );
+  assert.deepEqual(state.headings, ["Profile"]);
+  assert.ok(state.text.includes("Prototype rocks"));
 });

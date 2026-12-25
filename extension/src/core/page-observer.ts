@@ -6,12 +6,7 @@
  * caps/extracts PageState per docs/architecture.md, and returns a fresh
  * Map<id, WeakRef<Element>> for every snapshot.
  */
-import type {
-  ErrorCode,
-  PageElement,
-  PageState,
-  SensitiveKind,
-} from "./messages";
+import type { PageElement, PageState } from "./messages";
 
 export const MAX_PAGE_ELEMENTS = 150;
 export const MAX_LABEL_LENGTH = 80;
@@ -36,6 +31,8 @@ const SKIP_TEXT_TAGS = new Set([
   "title",
   "meta",
   "link",
+  "input",
+  "textarea",
   "option",
   "select",
   "svg",
@@ -143,12 +140,8 @@ export function chooseLabel(candidates: LabelCandidates): string {
 export function withFieldsetLegend(label: string, legend: string): string {
   const cleanLabel = normalizeWhitespace(label);
   const cleanLegend = normalizeWhitespace(legend);
-  if (!cleanLegend) {
-    return truncateText(cleanLabel, MAX_LABEL_LENGTH);
-  }
-  if (!cleanLabel) {
-    return truncateText(cleanLegend, MAX_LABEL_LENGTH);
-  }
+  if (!cleanLegend) return truncateText(cleanLabel, MAX_LABEL_LENGTH);
+  if (!cleanLabel) return truncateText(cleanLegend, MAX_LABEL_LENGTH);
   return truncateText(`${cleanLegend}: ${cleanLabel}`, MAX_LABEL_LENGTH);
 }
 
@@ -182,8 +175,7 @@ export function rankCandidates<T extends RankableCandidate>(
   return candidates
     .map((candidate, index) => ({ candidate, index }))
     .sort((a, b) => {
-      const modalDiff =
-        Number(b.candidate.inModal) - Number(a.candidate.inModal);
+      const modalDiff = Number(b.candidate.inModal) - Number(a.candidate.inModal);
       if (modalDiff !== 0) return modalDiff;
       const viewportDiff =
         Number(b.candidate.inViewport) - Number(a.candidate.inViewport);
@@ -244,6 +236,7 @@ export function observe(
   const snapshotId = options.snapshotId ?? createSnapshotId();
   const view = doc.defaultView;
   const visibility = new WeakMap<Element, boolean>();
+  const sensitivity = new WeakMap<Element, boolean>();
   const headings: string[] = [];
   const alerts: string[] = [];
   const seenAlerts = new Set<string>();
@@ -257,6 +250,14 @@ export function observe(
     return visible;
   };
 
+  const isSensitive = (element: Element): boolean => {
+    const cached = sensitivity.get(element);
+    if (cached !== undefined) return cached;
+    const result = isSensitiveControlElement(element);
+    sensitivity.set(element, result);
+    return result;
+  };
+
   walkElements(doc, (element) => {
     const tag = element.localName.toLowerCase();
     const explicitRole = firstRoleToken(element);
@@ -267,29 +268,24 @@ export function observe(
       explicitRole === "alert" ||
       (element.getAttribute("aria-live") ?? "").toLowerCase() === "assertive";
 
-    if (!isHeading && !isAlert && !interactive) {
-      return;
-    }
+    if (!isHeading && !isAlert && !interactive) return;
+
     const isHiddenFileInput = tag === "input" && inputType === "file";
-    if (!isHiddenFileInput && !isVisible(element)) {
-      return;
-    }
+    if (!isHiddenFileInput && !isVisible(element)) return;
 
     if (isHeading && headings.length < MAX_HEADINGS) {
-      const headingText = visibleText(element);
+      const headingText = visibleText(element, isSensitive);
       if (headingText) headings.push(headingText);
     }
     if (isAlert && alerts.length < MAX_ALERTS) {
-      const alertText = visibleText(element);
+      const alertText = visibleText(element, isSensitive);
       if (alertText && !seenAlerts.has(alertText)) {
         seenAlerts.add(alertText);
         alerts.push(alertText);
       }
     }
 
-    if (!interactive) {
-      return;
-    }
+    if (!interactive) return;
 
     const role = roleOf(element, tag, inputType, explicitRole);
     candidates.push({
@@ -309,7 +305,7 @@ export function observe(
 
   selected.forEach((candidate, index) => {
     const id = index + 1;
-    elements.push(buildPageElement(candidate, id));
+    elements.push(buildPageElement(candidate, id, isSensitive));
     mapEntries.push([id, candidate.element]);
   });
 
@@ -319,7 +315,7 @@ export function observe(
     title: normalizeWhitespace(doc.title ?? ""),
     headings,
     alerts,
-    text: collectPageText(doc),
+    text: collectPageText(doc, isSensitive),
     omitted_count: Math.max(0, candidates.length - selected.length),
     // Ticket 05 fills CAPTCHA/payment iframe flags; iframe reading is out of scope here.
     has_captcha: false,
@@ -369,33 +365,23 @@ function composedParent(element: Element): Element | null {
   return null;
 }
 
-function isAriaHiddenOrInert(element: Element): boolean {
+/**
+ * Shared visibility check: hidden/inert subtrees, display:none, own
+ * visibility/collapse, zero opacity (including ancestors), and optional layout box.
+ */
+function isElementVisible(element: Element, requireLayout = true): boolean {
+  const view = element.ownerDocument?.defaultView;
+  if (!view) return false;
   for (let node: Element | null = element; node; node = composedParent(node)) {
     if (
       node.hasAttribute("hidden") ||
       node.getAttribute("aria-hidden") === "true" ||
       node.hasAttribute("inert")
     ) {
-      return true;
+      return false;
     }
-  }
-  return false;
-}
-
-/**
- * Shared visibility check: hidden/inert subtrees, display:none, own
- * visibility/collapse, zero opacity (including ancestors), and optional layout box.
- */
-function isElementVisible(element: Element, requireLayout = true): boolean {
-  if (isAriaHiddenOrInert(element)) return false;
-  const view = element.ownerDocument?.defaultView;
-  if (!view) return false;
-  for (let node: Element | null = element; node; node = composedParent(node)) {
     const style = view.getComputedStyle(node);
-    if (
-      style.display === "none" ||
-      Number.parseFloat(style.opacity) === 0
-    ) {
+    if (style.display === "none" || Number.parseFloat(style.opacity) === 0) {
       return false;
     }
     if (
@@ -515,7 +501,11 @@ function isFormField(
 
 function isOpenModal(element: Element): boolean {
   const tag = element.localName.toLowerCase();
-  if (tag === "dialog" && (element as HTMLDialogElement).open) return true;
+  if (tag === "dialog") {
+    if (!(element as HTMLDialogElement).open) return false;
+    // `.open` is also true for modeless show(); only :modal marks showModal().
+    return element.matches(":modal");
+  }
   const role = firstRoleToken(element);
   return (
     (role === "dialog" || role === "alertdialog") &&
@@ -534,10 +524,8 @@ function isElementInViewport(element: Element, view: Window | null): boolean {
   const rect = element.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return false;
   const doc = element.ownerDocument;
-  const viewportWidth =
-    view?.innerWidth || doc.documentElement?.clientWidth || 0;
-  const viewportHeight =
-    view?.innerHeight || doc.documentElement?.clientHeight || 0;
+  const viewportWidth = view?.innerWidth || doc.documentElement?.clientWidth || 0;
+  const viewportHeight = view?.innerHeight || doc.documentElement?.clientHeight || 0;
   return (
     rect.bottom > 0 &&
     rect.right > 0 &&
@@ -546,24 +534,128 @@ function isElementInViewport(element: Element, view: Window | null): boolean {
   );
 }
 
-function visibleText(element: Element): string {
-  const text =
-    typeof HTMLElement !== "undefined" && element instanceof HTMLElement
-      ? element.innerText
-      : element.textContent ?? "";
-  return normalizeWhitespace(text);
+interface VisibleTextOptions {
+  followShadowRoots?: boolean;
+  maxLength?: number;
+  skipElement?: (element: Element) => boolean;
+  requireVisibility?: boolean;
 }
 
-function buildPageElement(candidate: CandidateMeta, id: number): PageElement {
+const DESCRIPTOR_SKIP_TAGS = new Set(["input", "textarea", "select", "option"]);
+const DESCRIPTOR_SKIP_ROLES = new Set([
+  "textbox",
+  "searchbox",
+  "spinbutton",
+  "combobox",
+  "listbox",
+]);
+
+/** Exclude value-bearing form controls and editable subtrees from label text. */
+function isDescriptorExcluded(element: Element): boolean {
+  if (DESCRIPTOR_SKIP_TAGS.has(element.localName.toLowerCase())) return true;
+  if (isContentEditableHost(element)) return true;
+  return DESCRIPTOR_SKIP_ROLES.has(firstRoleToken(element));
+}
+
+/** Shared visible-text extractor for labels, headings/alerts, editors, and page text. */
+function collectVisibleText(root: Node, options: VisibleTextOptions = {}): string {
+  const chunks: string[] = [];
+  const maxLength = options.maxLength ?? Number.POSITIVE_INFINITY;
+  const requireVisibility = options.requireVisibility ?? true;
+  let collected = 0;
+
+  const appendBoundary = (): void => {
+    const last = chunks[chunks.length - 1];
+    if (!last || /\s$/.test(last)) return;
+    chunks.push(" ");
+  };
+  const appendText = (value: string): void => {
+    if (!value) return;
+    if (/^\s+$/.test(value)) {
+      appendBoundary();
+      return;
+    }
+    chunks.push(value);
+    const meaningful = value.replace(/\s+/g, "");
+    collected += meaningful.length + 1;
+  };
+  const isBlockLike = (element: Element): boolean => {
+    const display = element.ownerDocument?.defaultView?.getComputedStyle?.(
+      element,
+    ).display;
+    return (
+      typeof display === "string" &&
+      display.length > 0 &&
+      display !== "none" &&
+      display !== "contents" &&
+      !display.startsWith("inline")
+    );
+  };
+
+  const visit = (node: Node): void => {
+    if (collected >= maxLength) return;
+    if (node.nodeType === NODE_TEXT) {
+      appendText(node.nodeValue ?? "");
+      return;
+    }
+    const isElement = node.nodeType === NODE_ELEMENT;
+    if (
+      !isElement &&
+      node.nodeType !== NODE_DOCUMENT &&
+      node.nodeType !== NODE_DOCUMENT_FRAGMENT
+    ) {
+      return;
+    }
+    let block = false;
+    if (isElement) {
+      const element = node as Element;
+      const tag = element.localName.toLowerCase();
+      if (SKIP_TEXT_TAGS.has(tag) || element.hasAttribute(OBSERVER_ATTRIBUTE)) return;
+      if (options.skipElement?.(element)) return;
+      if (requireVisibility && !isElementVisible(element, false)) return;
+      if (tag === "br") {
+        appendBoundary();
+        return;
+      }
+      block = isBlockLike(element);
+      if (block) appendBoundary();
+      if (options.followShadowRoots && element.shadowRoot) {
+        visit(element.shadowRoot);
+      }
+    }
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      visit(child);
+      if (collected >= maxLength) break;
+    }
+    if (block) appendBoundary();
+  };
+
+  visit(root);
+  return normalizeWhitespace(chunks.join(""));
+}
+
+function visibleText(
+  element: Element,
+  skipElement?: (element: Element) => boolean,
+): string {
+  return collectVisibleText(element, { skipElement });
+}
+
+function buildPageElement(
+  candidate: CandidateMeta,
+  id: number,
+  isSensitive: (element: Element) => boolean,
+): PageElement {
   const { element, tag, inputType, role, inViewport } = candidate;
-  const baseLabel = elementBaseLabel(element, tag, inputType, role);
+  const sensitive = isSensitive(element);
+  const baseLabel = elementBaseLabel(element, tag, inputType, role, isSensitive);
   const checkable = isCheckable(tag, inputType, role);
   const legend = checkable ? fieldsetLegendFor(element) : "";
   const label = legend ? withFieldsetLegend(baseLabel, legend) : baseLabel;
-  const optionsInfo = readOptions(element, tag);
-  const value = readValue(element, tag, inputType, label);
+  const optionsInfo = readOptions(element, tag, sensitive);
+  const value = readValue(element, tag, inputType, sensitive, isSensitive);
   const checked = readChecked(element, tag, inputType, role);
-  const filled = readFilled(role, value, checked);
+  const filled = readFilled(element, tag, role, value, checked);
   return {
     id,
     tag,
@@ -579,16 +671,12 @@ function buildPageElement(candidate: CandidateMeta, id: number): PageElement {
     options: optionsInfo.options,
     options_truncated: optionsInfo.options_truncated,
     in_viewport: inViewport,
-    sensitive: null as SensitiveKind | null,
-    error: null as ErrorCode | null,
+    sensitive: null,
+    error: null,
   };
 }
 
-function isCheckable(
-  tag: string,
-  inputType: string | null,
-  role: string,
-): boolean {
+function isCheckable(tag: string, inputType: string | null, role: string): boolean {
   return (
     (tag === "input" && (inputType === "checkbox" || inputType === "radio")) ||
     CHECKABLE_ROLES.has(role)
@@ -612,39 +700,17 @@ function ariaLabelledByText(element: Element): string {
     const referenced = root.getElementById(id);
     if (!referenced) continue;
     const text =
-      normalizeWhitespace(referenced.textContent ?? "") ||
-      normalizeWhitespace(referenced.getAttribute("aria-label") ?? "");
+      collectVisibleText(referenced, {
+        skipElement: isDescriptorExcluded,
+        requireVisibility: false,
+      }) || normalizeWhitespace(referenced.getAttribute("aria-label") ?? "");
     if (text) parts.push(text);
   }
   return parts.join(" ");
 }
 
 function labelText(label: Element): string {
-  if (!isElementVisible(label, false)) return "";
-  const parts: string[] = [];
-  const visit = (node: Node): void => {
-    if (node.nodeType === NODE_TEXT) {
-      const text = normalizeWhitespace(node.nodeValue ?? "");
-      if (text) parts.push(text);
-      return;
-    }
-    if (node.nodeType !== NODE_ELEMENT) return;
-    const element = node as Element;
-    if (
-      SKIP_TEXT_TAGS.has(element.localName.toLowerCase()) ||
-      element.hasAttribute(OBSERVER_ATTRIBUTE)
-    ) {
-      return;
-    }
-    if (!isElementVisible(element, false)) return;
-    for (let child = element.firstChild; child; child = child.nextSibling) {
-      visit(child);
-    }
-  };
-  for (let child = label.firstChild; child; child = child.nextSibling) {
-    visit(child);
-  }
-  return normalizeWhitespace(parts.join(" "));
+  return collectVisibleText(label, { skipElement: isDescriptorExcluded });
 }
 
 function labelTextFor(element: Element): string {
@@ -656,16 +722,16 @@ function labelTextFor(element: Element): string {
     }
   }
   for (let node = composedParent(element); node; node = composedParent(node)) {
-    if (node.localName === "label") {
+    if (node.localName.toLowerCase() === "label") {
       const text = labelText(node);
       if (text) return text;
     }
   }
   const id = element.getAttribute("id");
-  if (id) {
-    const root = rootOf(element);
-    const labels = root.querySelectorAll(`label[for="${CSS.escape(id)}"]`);
-    for (const label of Array.from(labels)) {
+  if (!id) return "";
+  const root = rootOf(element);
+  for (const label of Array.from(root.querySelectorAll("label[for]"))) {
+    if (label.getAttribute("for") === id) {
       const text = labelText(label);
       if (text) return text;
     }
@@ -675,10 +741,13 @@ function labelTextFor(element: Element): string {
 
 function fieldsetLegendFor(element: Element): string {
   for (let node = composedParent(element); node; node = composedParent(node)) {
-    if (node.localName !== "fieldset") continue;
+    if (node.localName.toLowerCase() !== "fieldset") continue;
     for (const child of Array.from(node.children)) {
-      if (child.localName === "legend") {
-        return normalizeWhitespace(child.textContent ?? "");
+      if (child.localName.toLowerCase() === "legend") {
+        return collectVisibleText(child, {
+          skipElement: isDescriptorExcluded,
+          requireVisibility: false,
+        });
       }
     }
     return "";
@@ -710,11 +779,23 @@ function buttonValueOf(element: Element, tag: string, inputType: string | null):
   return "";
 }
 
+/** Evaluate label sources in priority order, stopping at the first non-empty match. */
+function firstLabel(
+  sources: ReadonlyArray<() => string | null | undefined>,
+): string {
+  for (const source of sources) {
+    const normalized = normalizeWhitespace(source() ?? "");
+    if (normalized) return truncateText(normalized, MAX_LABEL_LENGTH);
+  }
+  return "";
+}
+
 function elementBaseLabel(
   element: Element,
   tag: string,
   inputType: string | null,
   role: string,
+  isSensitive: (element: Element) => boolean,
 ): string {
   const textLabelable =
     tag !== "input" &&
@@ -723,20 +804,19 @@ function elementBaseLabel(
     !isContentEditableHost(element) &&
     role !== "textbox" &&
     role !== "searchbox" &&
-    role !== "combobox" &&
-    role !== "listbox" &&
-    role !== "spinbutton";
-  return chooseLabel({
-    labelledBy: ariaLabelledByText(element),
-    ariaLabel: element.getAttribute("aria-label") ?? "",
-    label: labelTextFor(element),
-    placeholder: element.getAttribute("placeholder") ?? "",
-    title: element.getAttribute("title") ?? "",
-    text: textLabelable ? visibleText(element) : "",
-    imgAlt: childImageAlt(element, inputType),
-    buttonValue: buttonValueOf(element, tag, inputType),
-    name: element.getAttribute("name") ?? "",
-  });
+    role !== "spinbutton" &&
+    role !== "listbox";
+  return firstLabel([
+    () => ariaLabelledByText(element),
+    () => element.getAttribute("aria-label"),
+    () => labelTextFor(element),
+    () => element.getAttribute("placeholder"),
+    () => element.getAttribute("title"),
+    () => (textLabelable ? visibleText(element, isSensitive) : ""),
+    () => childImageAlt(element, inputType),
+    () => buttonValueOf(element, tag, inputType),
+    () => element.getAttribute("name"),
+  ]);
 }
 
 function optionLabel(option: HTMLOptionElement): string {
@@ -750,16 +830,14 @@ function optionLabel(option: HTMLOptionElement): string {
 function readOptions(
   element: Element,
   tag: string,
+  sensitive: boolean,
 ): { options: string[] | null; options_truncated: boolean } {
-  if (tag !== "select") {
+  if (tag !== "select" || sensitive) {
     return { options: null, options_truncated: false };
   }
   return capOptions(Array.from((element as HTMLSelectElement).options).map(optionLabel));
 }
 
-// Conservative pre-Ticket-05 guard: over-filtering values is safe, leaking a
-// password/OTP/card value is not. Ticket 05 replaces this with full sticky
-// sensitive classification; keep "pin code"/"pincode" out of password matching.
 function tokenizeSensitiveWords(value: string): string[] {
   return value
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
@@ -780,15 +858,20 @@ export function isSensitiveValueText(value: string): boolean {
   );
 }
 
-function shouldSkipValueRead(
-  element: Element,
-  tag: string,
-  inputType: string | null,
-  label: string,
-): boolean {
-  if (tag !== "input" && tag !== "textarea" && tag !== "select") return false;
-  if (tag === "input" && inputType === "password") return true;
-  const autocompleteTokens = (element.getAttribute("autocomplete") ?? "")
+interface SensitiveFieldSources {
+  type: string | null;
+  autocomplete: string | null;
+  labelledBy: string;
+  ariaLabel: string | null;
+  label: string;
+  placeholder: string | null;
+  name: string | null;
+  id: string | null;
+}
+
+function isSensitiveFieldDescriptor(sources: SensitiveFieldSources): boolean {
+  if ((sources.type ?? "").toLowerCase() === "password") return true;
+  const autocompleteTokens = (sources.autocomplete ?? "")
     .toLowerCase()
     .split(/\s+/)
     .filter(Boolean);
@@ -800,38 +883,75 @@ function shouldSkipValueRead(
     return true;
   }
   return [
-    element.getAttribute("name"),
-    element.getAttribute("id"),
-    element.getAttribute("placeholder"),
-    element.getAttribute("aria-label"),
-    label,
-  ].some((descriptor) => descriptor !== null && isSensitiveValueText(descriptor));
+    sources.labelledBy,
+    sources.ariaLabel,
+    sources.label,
+    sources.placeholder,
+    sources.name,
+    sources.id,
+  ].some(
+    (descriptor) =>
+      typeof descriptor === "string" &&
+      descriptor.length > 0 &&
+      isSensitiveValueText(descriptor),
+  );
+}
+
+/**
+ * Conservative pre-Ticket-05 guard: classify from full (uncapped) descriptors
+ * before any value, editable text, page text, or select option reads.
+ */
+function isSensitiveControlElement(element: Element): boolean {
+  const tag = element.localName.toLowerCase();
+  const role = firstRoleToken(element);
+  const isControl =
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    isContentEditableHost(element) ||
+    role === "textbox" ||
+    role === "searchbox" ||
+    role === "spinbutton";
+  if (!isControl) return false;
+  return isSensitiveFieldDescriptor({
+    type: tag === "input" ? inputTypeOf(element) : null,
+    autocomplete: element.getAttribute("autocomplete"),
+    labelledBy: ariaLabelledByText(element),
+    ariaLabel: element.getAttribute("aria-label"),
+    label: labelTextFor(element),
+    placeholder: element.getAttribute("placeholder"),
+    name: element.getAttribute("name"),
+    id: element.getAttribute("id"),
+  });
+}
+
+function selectedOptionsOf(element: Element): HTMLOptionElement[] {
+  return Array.from((element as HTMLSelectElement).selectedOptions);
 }
 
 function readValue(
   element: Element,
   tag: string,
   inputType: string | null,
-  label: string,
+  sensitive: boolean,
+  isSensitive: (element: Element) => boolean,
 ): string | null {
+  if (sensitive) return null;
   if (tag === "input") {
     if (inputType === null || NON_VALUE_INPUT_TYPES.has(inputType)) return null;
-    if (shouldSkipValueRead(element, tag, inputType, label)) return null;
     return truncateText((element as HTMLInputElement).value, MAX_VALUE_LENGTH);
   }
   if (tag === "textarea") {
-    if (shouldSkipValueRead(element, tag, inputType, label)) return null;
     return truncateText((element as HTMLTextAreaElement).value, MAX_VALUE_LENGTH);
   }
   if (tag === "select") {
-    if (shouldSkipValueRead(element, tag, inputType, label)) return null;
-    const selected = Array.from((element as HTMLSelectElement).selectedOptions)
+    const selected = selectedOptionsOf(element)
       .map(optionLabel)
       .filter((value) => value.length > 0);
     return truncateText(selected.join(", "), MAX_VALUE_LENGTH);
   }
   if (isContentEditableHost(element)) {
-    return truncateText(visibleText(element), MAX_VALUE_LENGTH);
+    return truncateText(visibleText(element, isSensitive), MAX_VALUE_LENGTH);
   }
   return null;
 }
@@ -856,14 +976,22 @@ function readChecked(
 }
 
 function readFilled(
+  element: Element,
+  tag: string,
   role: string,
   value: string | null,
   checked: boolean | null,
 ): boolean {
-  if (CHECKABLE_ROLES.has(role)) {
-    return checked === true;
+  if (CHECKABLE_ROLES.has(role)) return checked === true;
+  if (value === null) return false;
+  if (tag === "select") {
+    const selected = selectedOptionsOf(element);
+    return (
+      selected.length > 0 &&
+      selected.some((option) => option.value.trim().length > 0)
+    );
   }
-  return value !== null && value.length > 0;
+  return value.length > 0;
 }
 
 function readExpanded(element: Element, tag: string): boolean | null {
@@ -872,7 +1000,7 @@ function readExpanded(element: Element, tag: string): boolean | null {
   if (ariaExpanded === "false") return false;
   if (tag === "summary") {
     const parent = composedParent(element);
-    if (parent?.localName === "details") {
+    if (parent?.localName.toLowerCase() === "details") {
       return (parent as HTMLDetailsElement).open;
     }
   }
@@ -896,44 +1024,14 @@ function readRequired(element: Element): boolean {
   );
 }
 
-function collectPageText(doc: Document): string {
-  const parts: string[] = [];
-  let collected = 0;
-
-  const visit = (node: Node): void => {
-    if (collected >= MAX_TEXT_COLLECT_LENGTH) return;
-    if (node.nodeType === NODE_TEXT) {
-      const text = normalizeWhitespace(node.nodeValue ?? "");
-      if (text) {
-        parts.push(text);
-        collected += text.length + 1;
-      }
-      return;
-    }
-    const isElement = node.nodeType === NODE_ELEMENT;
-    const isContainer =
-      isElement ||
-      node.nodeType === NODE_DOCUMENT ||
-      node.nodeType === NODE_DOCUMENT_FRAGMENT;
-    if (!isContainer) return;
-    if (isElement) {
-      const element = node as Element;
-      const tag = element.localName.toLowerCase();
-      if (SKIP_TEXT_TAGS.has(tag) || element.hasAttribute(OBSERVER_ATTRIBUTE)) {
-        return;
-      }
-      if (!isElementVisible(element, false)) return;
-      if (element.shadowRoot) visit(element.shadowRoot);
-    }
-    for (let child = node.firstChild; child; child = child.nextSibling) {
-      visit(child);
-      if (collected >= MAX_TEXT_COLLECT_LENGTH) break;
-    }
-  };
-
-  visit(doc);
-  return truncateText(
-    normalizeWhitespace(parts.join(" ")),
-    MAX_PAGE_TEXT_LENGTH,
-  );
+function collectPageText(
+  doc: Document,
+  isSensitive: (element: Element) => boolean,
+): string {
+  const text = collectVisibleText(doc, {
+    followShadowRoots: true,
+    maxLength: MAX_TEXT_COLLECT_LENGTH,
+    skipElement: isSensitive,
+  });
+  return truncateText(text, MAX_PAGE_TEXT_LENGTH);
 }

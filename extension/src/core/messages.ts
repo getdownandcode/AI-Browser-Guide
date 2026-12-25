@@ -172,6 +172,12 @@ export type ContentToWorkerMessage =
       error: ErrorCode | null;
       state_changed: boolean;
       target_label: string | null;
+    })
+  // TEMPORARY (Ticket 04): debug observe count reply (no PageState over the bridge).
+  | (RunEnvelope & {
+      type: "TEST_OBSERVE_COUNT";
+      count: number;
+      omitted_count: number;
     });
 
 export type ExtensionMessage =
@@ -476,6 +482,16 @@ export function validateMessage(value: unknown): MessageValidation {
         error: value.error,
         state_changed: value.state_changed,
         target_label: value.target_label,
+      });
+    case "TEST_OBSERVE_COUNT":
+      if (!isNonNegativeInteger(value.count) || !isNonNegativeInteger(value.omitted_count)) {
+        return invalid("TEST_OBSERVE_COUNT requires non-negative integer counts");
+      }
+      return valid({
+        type: "TEST_OBSERVE_COUNT",
+        run_id,
+        count: value.count,
+        omitted_count: value.omitted_count,
       });
     default:
       return invalid(`unknown message type: ${value.type}`);

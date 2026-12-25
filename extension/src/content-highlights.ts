@@ -1,7 +1,9 @@
 /**
  * Thin browser adapter for the Ticket 04 side-panel debug trigger.
  * Outlines every listed PageState element and labels it with its element_id.
- * Lives in a flagged shadow root so the Page Observer ignores the overlay.
+ * Lives in a flagged shadow root (and top-layer manual popover when supported)
+ * so the Page Observer ignores the overlay while it still paints over native
+ * modal dialogs without blocking pointer input.
  */
 import { OBSERVER_ATTRIBUTE } from "./core/page-observer";
 import type { PageElement } from "./core/messages";
@@ -10,6 +12,11 @@ interface HighlightEntry {
   element: WeakRef<Element>;
   box: HTMLDivElement;
 }
+
+type PopoverElement = HTMLDivElement & {
+  showPopover?: () => void;
+  hidePopover?: () => void;
+};
 
 let cleanupActive: (() => void) | null = null;
 
@@ -24,15 +31,19 @@ export function highlightObservedElements(
 ): void {
   clearDebugHighlights();
 
-  const host = document.createElement("div");
+  const host = document.createElement("div") as PopoverElement;
   host.setAttribute(OBSERVER_ATTRIBUTE, "");
+  host.setAttribute("aria-hidden", "true");
   host.style.cssText =
-    "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
+    "display:block;position:fixed;inset:0;width:100vw;height:100vh;" +
+    "max-width:none;max-height:none;margin:0;padding:0;border:0;" +
+    "background:transparent;overflow:visible;pointer-events:none;" +
+    "z-index:2147483647;";
 
   const shadow = host.attachShadow({ mode: "open" });
   const style = document.createElement("style");
   style.textContent = `
-    :host { all: initial; }
+    :host { all: initial; display: block; }
     .layer { position: fixed; inset: 0; pointer-events: none; }
     .box {
       position: fixed;
@@ -44,6 +55,7 @@ export function highlightObservedElements(
       border-radius: 4px;
       background: rgba(37, 99, 235, 0.12);
       box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.65);
+      pointer-events: none;
     }
     .badge {
       position: absolute;
@@ -56,6 +68,7 @@ export function highlightObservedElements(
       font: 600 10px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       letter-spacing: 0.02em;
       white-space: nowrap;
+      pointer-events: none;
     }
   `;
   const layer = document.createElement("div");
@@ -111,13 +124,29 @@ export function highlightObservedElements(
   });
   window.addEventListener("resize", scheduleRender, { passive: true });
 
+  const supportsPopover = typeof host.showPopover === "function";
+  if (supportsPopover) {
+    host.setAttribute("popover", "manual");
+  }
   document.documentElement.append(host);
+  if (supportsPopover) {
+    try {
+      host.showPopover?.();
+    } catch {
+      host.removeAttribute("popover");
+    }
+  }
   render();
 
   cleanupActive = () => {
     window.removeEventListener("scroll", scheduleRender, { capture: true });
     window.removeEventListener("resize", scheduleRender);
     if (frameId !== null) cancelAnimationFrame(frameId);
+    try {
+      if (host.matches(":popover-open")) host.hidePopover?.();
+    } catch {
+      // Remove still tears down the overlay if popover state is unavailable.
+    }
     host.remove();
   };
 }
