@@ -10,7 +10,7 @@ flowchart LR
 ```
 
 ## Deep module seams
-1. **Page Observer & Safety Core** (extension, pure TS): `observe(doc, profile, stickySensitive) -> {pageState, elementMap, redactions}`. Tested in `extension/tests/core.test.ts`.
+1. **Page Observer & Safety Core** (extension, pure TS): `observe(doc, profile, stickySensitive) -> {pageState, elementMap, triggerMap, redactions}`. `triggerMap` maps hidden `<input type="file">` IDs to their visible label/button trigger for cursor targeting. Tested in `extension/tests/core.test.ts`.
 2. **Task Controller** (extension, pure TS reducer): `reduce(state, event) -> {nextState, effects[]}` owning `run_id`, state transitions, loop detection, Confirm binding, and `storage.session` shape. Thin adapters call `chrome.*` and `fetch`. Tested in `extension/tests/core.test.ts`.
 3. **Cursor & DOM Actuator** (extension, thin browser adapter): `(action, elementMap, run_id) -> ActionResult` with stability, occlusion, native setter, and `contenteditable` verification. Tested via `evals/evals.spec.ts`.
 4. **Agent Engine & `LLMProvider`** (backend, Python): thin FastAPI routes call `AgentEngine.step(...)` for Host/Origin checks, `request_id` reservation, Postgres history lookup, `<untrusted_page>` escaping, flat-schema Pydantic validation, retry-once, rate-limit fallback routing (`LLM_FALLBACKS`), and logging. Swappable `LLMProvider.decide(...) -> (Action, Usage)` (`FakeLLMProvider`, `OpenRouterProvider`, `GroqProvider`, `GeminiProvider`). Tested in `backend/tests/test_backend.py`.

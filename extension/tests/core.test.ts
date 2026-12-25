@@ -1165,6 +1165,9 @@ test("classifySensitiveText implements docs/safety.md rules and fixes 2FA/pinCod
   const passwordCases = [
     "password",
     "passcode",
+    "passWord",
+    "passCode",
+    "userPassWord",
     "passwd",
     "pwd",
     "mpin",
@@ -1172,6 +1175,9 @@ test("classifySensitiveText implements docs/safety.md rules and fixes 2FA/pinCod
     "pin",
     "m_pin",
     "t-pin",
+    "mPINCode",
+    "tPinCode",
+    "atmPinCode",
     "userPassword",
     "user_password",
     "user-password",
@@ -1240,6 +1246,9 @@ test("classifySensitiveText implements docs/safety.md rules and fixes 2FA/pinCod
     "PIN code",
     "pinCode1",
     "PINCode2",
+    "pin_code_1",
+    "pincode123",
+    "shippingPinCode",
     "pinCodeInput",
     "pincode1",
     "email",
@@ -1435,6 +1444,32 @@ test("observe maps hidden file inputs to their visible label or sibling trigger 
   );
   append(body, makeElement(doc, "button", { text: "Upload logo" }));
 
+  // Case 4: sole unrelated button inside <form> must not bind as file trigger.
+  const form = append(body, makeElement(doc, "form"));
+  const formFile = append(
+    form,
+    makeElement(doc, "input", {
+      type: "file",
+      attrs: { "aria-label": "Form attachment" },
+      display: "none",
+      rect: ZERO_RECT,
+    }),
+  );
+  append(form, makeElement(doc, "button", { text: "Submit" }));
+
+  // Case 5: sole generic Cancel button inside a wrapper div must not bind either.
+  const cancelWrap = append(body, makeElement(doc, "div"));
+  const cancelFile = append(
+    cancelWrap,
+    makeElement(doc, "input", {
+      type: "file",
+      attrs: { "aria-label": "Cancel wrap attachment" },
+      display: "none",
+      rect: ZERO_RECT,
+    }),
+  );
+  append(cancelWrap, makeElement(doc, "button", { text: "Cancel" }));
+
   const result = observe(doc, { snapshotId: "s-files" });
   const findByLabel = (label) =>
     result.pageState.elements.find((item) => item.label === label);
@@ -1456,4 +1491,16 @@ test("observe maps hidden file inputs to their visible label or sibling trigger 
   assert.equal(orphanItem.in_viewport, false);
   assert.equal(result.elementMap.get(orphanItem.id)?.deref(), orphanFile);
   assert.equal(result.triggerMap.get(orphanItem.id), undefined);
+
+  const formItem = findByLabel("Form attachment");
+  assert.ok(formItem);
+  assert.equal(formItem.in_viewport, false);
+  assert.equal(result.elementMap.get(formItem.id)?.deref(), formFile);
+  assert.equal(result.triggerMap.get(formItem.id), undefined);
+
+  const cancelItem = findByLabel("Cancel wrap attachment");
+  assert.ok(cancelItem);
+  assert.equal(cancelItem.in_viewport, false);
+  assert.equal(result.elementMap.get(cancelItem.id)?.deref(), cancelFile);
+  assert.equal(result.triggerMap.get(cancelItem.id), undefined);
 });
