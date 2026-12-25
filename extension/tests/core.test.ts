@@ -2,6 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { isRestrictedUrl } from "../src/core/restricted-urls.ts";
 import {
+  confirmFingerprint,
+  implicitSubmission,
+  isConfirmTargetCurrent,
+  isSubmitControl,
+  requiresConfirm,
+} from "../src/core/confirm.ts";
+import {
   MAX_ALERTS,
   MAX_HEADINGS,
   MAX_LABEL_LENGTH,
@@ -1571,7 +1578,7 @@ test("reduceTask enforces docs/behavior.md transitions, Pause/Resume, Stop final
     step: 2,
     action: { snapshot_id: "s2", action: "click", element_id: 2 },
     message: "Confirm submit?",
-    pending_confirm: null,
+    pending_confirm: { run_id: 3, snapshot_id: "s2", element_id: 2, url: "https://example.com", fingerprint: "submit" },
     log_entry: "Safety stop 1",
   });
   const rej1 = reduceTask(safety1.nextState, {
@@ -1587,7 +1594,10 @@ test("reduceTask enforces docs/behavior.md transitions, Pause/Resume, Stop final
     step: 3,
     action: { snapshot_id: "s3", action: "click", element_id: 2 },
     message: "Confirm again?",
-    pending_confirm: null,
+    pending_confirm: {
+      run_id: rej1.nextState.run_id, snapshot_id: "s3", element_id: 2,
+      url: "https://example.com", fingerprint: "submit",
+    },
     log_entry: "Safety stop 2",
   });
   const rej2 = reduceTask(safety2.nextState, {
@@ -1631,6 +1641,124 @@ test("reduceTask enforces docs/behavior.md transitions, Pause/Resume, Stop final
     reduceTask(waiting, { type: "CONFIRM", run_id: waiting.run_id - 1, decision: "approve" }).effects,
     [],
   );
+});
+
+test("Confirm rules use exact commit words and whole safe labels", () => {
+  const guarded = [
+    "Pay now", "Buy", "Purchase", "Place order", "Checkout", "Submit application",
+    "Apply now", "Confirm", "Delete", "Remove", "Send", "Post", "Publish",
+    "Register", "Sign up", "Unsubscribe", "Cancel order", "Cancel booking",
+    "Cancel subscription", "Book now", "Book tickets", "Book ticket",
+    "Send OTP", "Get OTP", "Resend OTP", "Request OTP", " \n Resend \t  OTP ",
+    "Next: submit", "Apply filters and submit", "Search flights and book tickets",
+  ];
+  const safe = ["Search", "Search flights", "Search buses", "Search trains",
+    " FIND ", "Next", "Back", "Apply filter", " \n Apply \t filters "];
+  for (const label of guarded) assert.equal(requiresConfirm(label, false, false), true, label);
+  for (const label of safe) assert.equal(requiresConfirm(label, true, true), false, label);
+  for (const label of ["buyers", "repurchase", "publisher", "cancel trip", "book a room",
+    "enter OTP", "Get OTPs", "Resend notification", "Open menu"]) {
+    assert.equal(requiresConfirm(label, false, true), false, label);
+  }
+  assert.equal(requiresConfirm("Proceed", true, false), true, "POST alone is enough");
+  assert.equal(requiresConfirm("   ", false, true), true, "unlabeled button");
+  assert.equal(requiresConfirm("", false, false), false, "an empty label alone is not enough");
+});
+
+test("Enter uses the first form-owned submitter, and supports implicit submit without one", () => {
+  assert.equal(isSubmitControl("button", ""), true);
+  assert.equal(isSubmitControl("button", "invalid"), true);
+  assert.equal(isSubmitControl("button", "submit", true), true);
+  assert.equal(isSubmitControl("button", "", true), false, "command is not a submitter");
+  assert.equal(isSubmitControl("button", "", false, true), false, "custom select face");
+  assert.equal(isSubmitControl("button", "button"), false);
+  assert.equal(isSubmitControl("button", "reset"), false);
+  assert.equal(isSubmitControl("input", "image"), true);
+  const field = { node: "text", blocksImplicitSubmit: true, submit: false, disabled: false };
+  const first = { node: "external-image", blocksImplicitSubmit: false, submit: true, disabled: false };
+  const second = { ...first, node: "inner-submit" };
+  assert.deepEqual(implicitSubmission([first, field, second], field.node), { kind: "button", node: first.node });
+  assert.deepEqual(implicitSubmission([{ ...first, disabled: true }, field, second], field.node), { kind: "none" });
+  assert.deepEqual(implicitSubmission([field], field.node), { kind: "form" });
+  assert.deepEqual(implicitSubmission([field, { ...field, node: "number" }], field.node), { kind: "none" });
+  assert.deepEqual(implicitSubmission([], field.node), { kind: "none" });
+});
+
+test("Confirm identity rejects a visually identical replacement and every stale binding field", () => {
+  const fields = { tag: "button", type: "submit", label: "Send OTP", formaction: "/send", method: "post" };
+  const captured = {
+    run_id: 7, snapshot_id: "snapshot", element_id: 12, url: "https://example.com/?tab=otp#send",
+    fingerprint: confirmFingerprint(fields),
+  };
+  const target = {
+    node: {}, form: {}, activationNode: {},
+    connected: true, visible: true, enabled: true, fingerprint: captured.fingerprint,
+  };
+  const current = (requested = captured, live = target, url = captured.url) =>
+    isConfirmTargetCurrent(requested, captured, target, live, url);
+  assert.equal(current(), true);
+  for (const changed of [{ run_id: 8 }, { snapshot_id: "new" }, { element_id: 11 },
+    { url: "https://example.com/" }, { fingerprint: "changed" }]) {
+    assert.equal(current({ ...captured, ...changed }), false);
+  }
+  for (const changed of [{ node: {} }, { activationNode: {} }, { form: {} },
+    { connected: false }, { visible: false }, { enabled: false }]) {
+    assert.equal(current(captured, { ...target, ...changed }), false);
+  }
+  for (const changed of [{ tag: "input" }, { type: "button" }, { label: "Buy" },
+    { formaction: "/changed" }, { method: "get" }]) {
+    assert.equal(current(captured, { ...target, fingerprint: confirmFingerprint({ ...fields, ...changed }) }), false);
+  }
+  assert.equal(current(captured, target, "https://example.com/?tab=otp#changed"), false);
+});
+
+test("confirmation replies are scoped and safety messages carry no model values", () => {
+  const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
+  assert.equal(validateMessage({ type: "CHECK_CONFIRM_TARGET", run_id: 8, binding }).ok, false);
+  const result = validateMessage({
+    type: "CHECK_ACTION_SAFETY", run_id: 7, snapshot_id: "s7",
+    action: { action: "type", element_id: 2, press_enter: true, value: "never forward this" },
+  });
+  assert.ok(result.ok && result.message.type === "CHECK_ACTION_SAFETY");
+  assert.deepEqual(result.message.action, { action: "type", element_id: 2, press_enter: true });
+  const reply = { type: "ACTION_SAFETY_RESULT", run_id: 7, snapshot_id: "s7", status: "confirm", binding, target_label: "Submit" };
+  assert.equal(validateMessage(reply).ok, true);
+  assert.equal(validateMessage({ ...reply, status: "clear" }).ok, false);
+  assert.equal(validateMessage({ ...reply, snapshot_id: "s8" }).ok, false);
+  assert.equal(validateMessage({ type: "CONFIRM_TARGET_RESULT", run_id: 7, valid: "true" }).ok, false);
+});
+
+test("Confirm cannot proceed before validation, and a stale result discards and requests a fresh page", () => {
+  const binding = { run_id: 7, snapshot_id: "s7", element_id: 2, url: "https://example.com/", fingerprint: "submit" };
+  const running = { ...INITIAL_TASK_SESSION, status: "running" as const, run_id: 7, tab_id: 90, mode: "do" as const };
+  const action = { snapshot_id: "s7", action: "click" as const, element_id: 2 };
+  const { nextState: waiting } = reduceTask(running, {
+    type: "SAFETY_STOP", run_id: 7, step: 2, action,
+    pending_confirm: binding, message: "Confirm?", log_entry: "Confirm",
+  });
+  for (const event of [
+    { type: "CONTINUE", run_id: 7 }, { type: "USER_ACTED", run_id: 7 },
+    { type: "USER_REPLY", run_id: 7, text: "yes" },
+  ] as const) assert.deepEqual(reduceTask(waiting, event).effects, []);
+  const approving = reduceTask(waiting, { type: "CONFIRM", run_id: 7, decision: "approve" });
+  assert.equal(approving.nextState, waiting);
+  assert.deepEqual(approving.effects, [{ type: "VERIFY_CONFIRM", binding, tab_id: 90 }]);
+  const checked = { type: "CONFIRM_TARGET_CHECKED", binding, valid: true } as const;
+  assert.deepEqual(reduceTask(waiting, { ...checked, binding: { ...binding, element_id: 3 } }).effects, []);
+  const paused = reduceTask(waiting, { type: "PAUSE" }).nextState;
+  assert.deepEqual(reduceTask(paused, checked).effects, [], "late check cannot outrun Pause");
+  const stale = reduceTask(waiting, { ...checked, valid: false });
+  assert.equal(stale.nextState.status, "running");
+  assert.equal(stale.nextState.pending_confirm, null);
+  assert.equal(stale.nextState.pending_action, null);
+  assert.equal(stale.nextState.run_id, 8);
+  assert.ok(stale.effects.some((effect) => effect.type === "REQUEST_STEP" && effect.run_id === 8));
+  const verified = reduceTask(waiting, checked);
+  assert.equal(verified.nextState.status, "waiting_user");
+  assert.equal(verified.nextState.reason, "guide_action");
+  assert.equal(verified.nextState.pending_confirm, null);
+  assert.match(verified.nextState.message, /Complete the step on the page/);
+  assert.deepEqual(reduceTask(verified.nextState, checked).effects, [], "a completed check cannot be replayed");
 });
 
 test("Stop race aborts in-flight fetch, drops late response, and emits no cursor effect", async () => {

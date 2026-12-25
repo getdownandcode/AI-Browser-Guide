@@ -81,8 +81,10 @@ Keys: `full_name, first_name, last_name, email, phone, city, college, degree, gr
 All messages carry `{type, run_id}` (where applicable):
 - **Panel -> Worker:** `START_TASK {goal, mode}`, `SET_MODE {mode}`, `PAUSE`, `RESUME`, `STOP`, `USER_REPLY {text}`, `CONTINUE`, `CONFIRM {decision: "approve" | "reject"}`, `GET_STATE`
 - **Worker -> Panel:** `STATE_UPDATED {status, reason, pause_reason, amber_warning, message, ui_log, pending_confirm, last_error}`
-- **Worker -> Content:** `PING`, `OBSERVE {snapshot_id, sticky_sensitive_ids}`, `GUIDE {snapshot_id, action, amber_warning, run_id}`, `ACT {snapshot_id, action, resolved_value, run_id}`, `CLEAR_CURSOR`, `CHECK_CONFIRM_TARGET {binding}`
-- **Content -> Worker:** `PONG`, `PAGE_STATE {page_state, redaction_notes}`, `GUIDE_EVENT {event: "acted" | "url_changed" | "occluded", snapshot_id}`, `ACTION_RESULT {success, error, state_changed, target_label}`
+- **Worker -> Content:** `PING`, `OBSERVE {snapshot_id, sticky_sensitive_ids}`, `GUIDE {snapshot_id, action, amber_warning, run_id}`, `ACT {snapshot_id, action, resolved_value, run_id}`, `CLEAR_CURSOR`, `CHECK_ACTION_SAFETY {snapshot_id, action: {action, element_id, press_enter}}`, `CHECK_CONFIRM_TARGET {binding}`
+- **Content -> Worker:** `PONG`, `PAGE_STATE {page_state, redaction_notes}`, `GUIDE_EVENT {event: "acted" | "url_changed" | "occluded", snapshot_id}`, `ACTION_RESULT {success, error, state_changed, target_label}`, `ACTION_SAFETY_RESULT {snapshot_id, status: "clear" | "confirm" | "stale", binding, target_label}`, `CONFIRM_TARGET_RESULT {valid}`
+
+Confirm checks are local. For Enter, the binding's element ID identifies the original input; the content script also pins the browser's actual default submitter and form owner by node identity. Internal URL matching includes query and fragment, unlike the sanitized model snapshot. Before the Do actuator lands, a valid check only hands the action back to the user; it does not click or submit. A future actuator must recheck in the content script immediately before acting, not treat the earlier worker reply as blanket permission.
 
 ## Local only
 FastAPI on `127.0.0.1:8000`, no login. Fix extension ID with manifest `"key"` (keep private `.pem` out of git). Accept `Host` `127.0.0.1:8000` or `localhost:8000` only. Require `Origin` = `EXTENSION_ORIGIN` (also for CORS); missing `Origin` returns `403`.

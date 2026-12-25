@@ -1,5 +1,7 @@
 import type {
   Action,
+  ConfirmBinding,
+  ContentToWorkerMessage,
   Mode,
   ObserveDebugResult,
   PageState,
@@ -8,6 +10,7 @@ import type {
   WorkerToContentMessage,
   WorkerToPanelMessage,
 } from "./core/messages";
+import { sameConfirmBinding } from "./core/confirm";
 import {
   isAction,
   isTrustedExtensionSender,
@@ -28,6 +31,7 @@ import {
 const PING_TIMEOUT_MS = 10_000;
 const BACKEND_URL = "http://127.0.0.1:8000";
 const SESSION_STATE_KEY = "task_session_state";
+const AMBER_WARNING = "This may submit or pay. Check first.";
 
 type PingAttempt = "pong" | "missing" | "timeout";
 type StateUpdatedMessage = Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>;
@@ -166,6 +170,9 @@ async function runEffect(effect: TaskEffect): Promise<void> {
     case "SHOW_GUIDE":
       await handleShowGuideEffect(effect.run_id, effect.action, effect.amber_warning);
       return;
+    case "VERIFY_CONFIRM":
+      await verifyConfirmEffect(effect.tab_id, effect.binding);
+      return;
     case "END_TASK":
       void sendEndTask(effect.task_id, effect.status, effect.failure_reason);
       return;
@@ -247,6 +254,43 @@ async function observeTab(
     if (!validated.ok || validated.message.type !== "PAGE_STATE") return null;
     return validated.message.page_state;
   });
+}
+
+async function checkActionSafety(tabId: number, runId: RunId, action: Action) {
+  type Result = Extract<ContentToWorkerMessage, { type: "ACTION_SAFETY_RESULT" }>;
+  const message: WorkerToContentMessage = {
+    type: "CHECK_ACTION_SAFETY",
+    run_id: runId,
+    snapshot_id: action.snapshot_id,
+    action: { action: action.action, element_id: action.element_id, press_enter: action.press_enter },
+  };
+  return sendToTabWithTimeout<Result | null>(tabId, message, null, (response) => {
+    const result = validateMessageForRun(response, runId);
+    if (!result.ok || result.message.type !== "ACTION_SAFETY_RESULT" ||
+        result.message.snapshot_id !== action.snapshot_id ||
+        (result.message.binding && result.message.binding.element_id !== action.element_id)) return null;
+    return result.message;
+  });
+}
+
+async function verifyConfirmEffect(tabId: number, binding: ConfirmBinding): Promise<void> {
+  const current = (): boolean =>
+    currentState.tab_id === tabId && currentState.run_id === binding.run_id &&
+    currentState.pending_confirm !== null && sameConfirmBinding(currentState.pending_confirm, binding);
+  if (!current()) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!current()) return;
+  const valid = Boolean(tab?.active && tab.url === binding.url && await sendToTabWithTimeout(
+    tabId,
+    { type: "CHECK_CONFIRM_TARGET", run_id: binding.run_id, binding },
+    false,
+    (response) => {
+      const result = validateMessageForRun(response, binding.run_id);
+      return result.ok && result.message.type === "CONFIRM_TARGET_RESULT" && result.message.valid;
+    },
+  ));
+  if (!current()) return;
+  await dispatch({ type: "CONFIRM_TARGET_CHECKED", binding, valid });
 }
 
 function formatStepEntry(step: number, action: Action, page: PageState): string {
@@ -472,13 +516,35 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     return;
   }
 
+  const check = action.element_id != null && (action.action === "click" ||
+    (action.action === "type" && action.press_enter === true));
+  const safety = check ? await checkActionSafety(tabId, runId, action) : null;
+  if (isRunStale(runId)) return;
+  const needsWarning = check && safety?.status !== "clear";
+  if (needsWarning && mode === "do") {
+    const binding = safety?.binding ?? null;
+    await dispatch({
+      type: "SAFETY_STOP",
+      run_id: runId,
+      step,
+      action,
+      pending_confirm: binding,
+      message: binding
+        ? safety?.target_label
+          ? `Confirm “${safety.target_label}”? It may submit or pay.`
+          : "Confirm this action? It may submit or pay."
+        : "Could not verify the exact target for confirmation. Complete the step manually if appropriate.",
+      log_entry: logEntry,
+    });
+    return;
+  }
   await dispatch({
     type: "GUIDE_STEP",
     run_id: runId,
     step,
     action,
-    amber_warning: false,
-    message: action.reason || null,
+    amber_warning: needsWarning,
+    message: needsWarning ? AMBER_WARNING : action.reason || null,
     log_entry: logEntry,
   });
 }

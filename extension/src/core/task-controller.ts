@@ -13,6 +13,7 @@ import type {
   TaskStatus,
   WaitingReason,
 } from "./messages.ts";
+import { sameConfirmBinding } from "./confirm.ts";
 
 export interface TaskSessionState {
   task_id: string | null;
@@ -47,6 +48,7 @@ export type TaskEffect =
   | { type: "CREATE_TASK"; run_id: number; goal: string; mode: Mode }
   | { type: "REQUEST_STEP"; run_id: number; mode: Mode }
   | { type: "SHOW_GUIDE"; run_id: number; action: Action; amber_warning: boolean }
+  | { type: "VERIFY_CONFIRM"; tab_id: number; binding: ConfirmBinding }
   | {
       type: "END_TASK";
       task_id: string;
@@ -84,6 +86,7 @@ export type TaskEvent =
   | { type: "CONTINUE"; run_id: number }
   | { type: "USER_REPLY"; run_id: number; text: string }
   | { type: "CONFIRM"; run_id: number; decision: "approve" | "reject" }
+  | { type: "CONFIRM_TARGET_CHECKED"; binding: ConfirmBinding; valid: boolean }
   | { type: "PAUSE" }
   | { type: "RESUME" }
   | { type: "STOP" }
@@ -142,6 +145,31 @@ function appendLog(log: readonly string[], entry: string): string[] {
 
 function noop(state: TaskSessionState): ReduceResult {
   return { nextState: state, effects: [] };
+}
+
+function discardConfirm(state: TaskSessionState): ReduceResult {
+  const runId = state.run_id + 1;
+  const message = "The confirmation target changed. Reading the page again.";
+  return {
+    nextState: {
+      ...state,
+      status: "running",
+      reason: null,
+      amber_warning: false,
+      run_id: runId,
+      pending_confirm: null,
+      pending_action: null,
+      request_id: null,
+      reject_streak: 0,
+      last_error: "stale_snapshot",
+      message,
+      ui_log: appendLog(state.ui_log, message),
+    },
+    effects: [
+      { type: "CLEAR_CURSOR" }, { type: "PERSIST" }, { type: "EMIT_STATE" },
+      { type: "REQUEST_STEP", run_id: runId, mode: state.mode },
+    ],
+  };
 }
 
 /** Pure state transition function matching docs/behavior.md. */
@@ -273,6 +301,11 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
 
     case "SAFETY_STOP": {
       if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      if (event.pending_confirm && (
+        event.pending_confirm.run_id !== state.run_id ||
+        event.pending_confirm.snapshot_id !== event.action.snapshot_id ||
+        event.pending_confirm.element_id !== event.action.element_id
+      )) return noop(state);
       return {
         nextState: {
           ...state,
@@ -299,6 +332,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
     case "CONTINUE":
     case "USER_REPLY": {
       if (state.status !== "waiting_user" || event.run_id !== state.run_id) return noop(state);
+      if (state.pending_confirm) return noop(state);
       const nextRunId = state.run_id + 1;
       const logEntry =
         event.type === "USER_REPLY" ? `Reply: ${event.text}` : undefined;
@@ -324,20 +358,14 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
     }
 
     case "CONFIRM": {
-      if (state.status !== "waiting_user" || event.run_id !== state.run_id) return noop(state);
+      if (state.status !== "waiting_user" || state.reason !== "safety" ||
+          event.run_id !== state.run_id || state.pending_confirm?.run_id !== state.run_id) return noop(state);
       const nextRunId = state.run_id + 1;
       if (event.decision === "approve") {
+        if (state.tab_id === null) return discardConfirm(state);
         return {
-          nextState: {
-            ...state,
-            status: "running",
-            reason: null,
-            amber_warning: false,
-            pending_confirm: null,
-            reject_streak: 0,
-            run_id: nextRunId,
-          },
-          effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
+          nextState: state,
+          effects: [{ type: "VERIFY_CONFIRM", tab_id: state.tab_id, binding: state.pending_confirm }],
         };
       }
       const nextStreak = state.reject_streak + 1;
@@ -380,10 +408,30 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           ui_log: appendLog(state.ui_log, "Confirmation rejected"),
         },
         effects: [
+          { type: "CLEAR_CURSOR" },
           { type: "PERSIST" },
           { type: "EMIT_STATE" },
           { type: "REQUEST_STEP", run_id: nextRunId, mode: state.mode },
         ],
+      };
+    }
+
+    case "CONFIRM_TARGET_CHECKED": {
+      if (state.status !== "waiting_user" || state.reason !== "safety" ||
+          state.run_id !== event.binding.run_id || !state.pending_confirm ||
+          !sameConfirmBinding(state.pending_confirm, event.binding)) return noop(state);
+      if (!event.valid || !state.pending_action) return discardConfirm(state);
+      // Ticket 15 validates the exact target but never acts. Future Do-mode code
+      // must repeat the live check immediately before any DOM mutation.
+      return {
+        nextState: {
+          ...state,
+          reason: "guide_action",
+          pending_confirm: null,
+          reject_streak: 0,
+          message: "Target verified. This version won’t act on your behalf. Complete the step on the page.",
+        },
+        effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
       };
     }
 
@@ -472,6 +520,10 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           nextState: {
             ...state,
             pending_confirm: null,
+            ...(state.pending_confirm ? {
+              pending_action: null,
+              message: "Extension restarted. The confirmation was cleared; continue to re-read the page.",
+            } : {}),
             request_id: null,
             run_id: nextRunId,
           },
@@ -518,6 +570,20 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
     case "TAB_CREATED": {
       if (!isActiveStatus(state.status) || state.tab_id === null) return noop(state);
       if (event.opener_tab_id !== state.tab_id) return noop(state);
+      if (state.pending_confirm) {
+        const result = discardConfirm(state);
+        return {
+          nextState: {
+            ...result.nextState,
+            tab_id: event.tab_id,
+            tab_stack: [...state.tab_stack, state.tab_id],
+            waiting_for_tab_focus: false,
+          },
+          effects: result.effects.map((effect) => effect.type === "CLEAR_CURSOR"
+            ? { ...effect, tab_id: state.tab_id }
+            : effect),
+        };
+      }
       const nextRunId = state.run_id + 1;
       const oldTabId = state.tab_id;
       const effects: TaskEffect[] = [{ type: "CLEAR_CURSOR", tab_id: oldTabId }];
@@ -557,6 +623,18 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
       if (state.tab_stack.length > 0) {
         const openerTabId = state.tab_stack[state.tab_stack.length - 1];
         const remainingStack = state.tab_stack.slice(0, -1);
+        if (state.pending_confirm) {
+          const result = discardConfirm(state);
+          return {
+            nextState: {
+              ...result.nextState,
+              tab_id: openerTabId,
+              tab_stack: remainingStack,
+              waiting_for_tab_focus: false,
+            },
+            effects: result.effects,
+          };
+        }
         const nextRunId = state.run_id + 1;
         const effects: TaskEffect[] = [];
         if (state.status === "running") {
