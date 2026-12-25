@@ -200,7 +200,7 @@ if (!window.__aiBrowserGuideContentLoaded) {
         report("url_changed");
         return false;
       }
-      if (!protectedTarget) activeSignal = watchGuideSignal(target, observationUrl, stickySensitive, report);
+      if (!protectedTarget) activeSignal = watchGuideSignal(target, action.action, observationUrl, stickySensitive, report);
       if (!target || observationUrl !== location.href) return false;
 
       void showCursor({

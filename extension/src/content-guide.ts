@@ -1,4 +1,4 @@
-import type { GuideEventType } from "./core/messages";
+import type { ActionType, GuideEventType } from "./core/messages";
 import { OBSERVER_ATTRIBUTE, readSensitiveKind, type StickySensitiveStore } from "./core/page-observer";
 
 const QUIET_MS = 500;
@@ -19,6 +19,7 @@ export function isUnwatchableGuideTarget(target: Element, stickySensitive: Stick
 /** Watch one trusted interaction, without reading any field values or acting on the page. */
 export function watchGuideSignal(
   target: Element | null,
+  action: ActionType,
   expectedUrl: string,
   stickySensitive: StickySensitiveStore,
   report: (signal: GuideSignal) => void,
@@ -60,6 +61,18 @@ export function watchGuideSignal(
   const text = target instanceof HTMLTextAreaElement ||
     (inputType !== null && !CLICK_INPUT_TYPES.has(inputType) && !changeOnly) ||
     (target instanceof HTMLElement && target.isContentEditable);
+
+  // An editable ARIA combobox/date-menu can still require a user click to
+  // open its custom popup before a separate typing/option-selection step.
+  // Native change-only controls keep their own signal even if they have roles.
+  const role = target.getAttribute("role")?.trim().toLowerCase().split(/\s+/)[0];
+  const popup = target.getAttribute("aria-haspopup")?.trim().toLowerCase();
+  const clickToOpen = action === "click" && text && !changeOnly &&
+    (role === "combobox" || ["true", "menu", "listbox", "tree", "grid", "dialog"].includes(popup ?? ""));
+  if (clickToOpen) {
+    window.addEventListener("click", handle, options);
+    return controller;
+  }
   if (changeOnly || text) {
     // Native change events in shadow DOM can be non-composed.
     target.getRootNode().addEventListener("change", handle, options);
