@@ -41,6 +41,9 @@ export type ErrorCode =
   | "injection_failed"
   | "timeout";
 
+export type SensitiveKind = "password" | "otp" | "card" | "captcha";
+export type ObserveDebugResult = PingResult | "observe_failed";
+
 export type ActionType = "click" | "type" | "select" | "scroll" | "ask_user" | "done" | "fail";
 export type ActionRisk = "low" | "medium" | "high";
 export type ScrollDirection = "up" | "down";
@@ -61,12 +64,38 @@ export interface Action {
   message?: string | null;
 }
 
-/** Placeholder shape until the Page Observer lands in Ticket 04. */
+export interface PageElement {
+  id: number;
+  tag: string;
+  role: string;
+  input_type: string | null;
+  label: string;
+  value: string | null;
+  filled: boolean;
+  checked: boolean | null;
+  expanded: boolean | null;
+  disabled: boolean;
+  required: boolean;
+  options: string[] | null;
+  options_truncated: boolean;
+  in_viewport: boolean;
+  sensitive: SensitiveKind | null;
+  error: ErrorCode | null;
+}
+
+/** DOM-only page snapshot shape from docs/architecture.md. */
 export interface PageState {
   snapshot_id: string;
   url: string;
   title: string;
-  [key: string]: unknown;
+  headings: string[];
+  alerts: string[];
+  text: string;
+  omitted_count: number;
+  has_captcha: boolean;
+  has_payment_frame: boolean;
+  iframe_count: number;
+  elements: PageElement[];
 }
 
 export interface ConfirmBinding {
@@ -93,7 +122,9 @@ export type PanelToWorkerMessage =
   | (RunEnvelope & { type: "CONFIRM"; decision: ConfirmDecision })
   | (RunEnvelope & { type: "GET_STATE" })
   // TEMPORARY (Ticket 03): connection check button; replaced when TaskController lands in Ticket 13.
-  | (RunEnvelope & { type: "TEST_PING_ACTIVE_TAB" });
+  | (RunEnvelope & { type: "TEST_PING_ACTIVE_TAB" })
+  // TEMPORARY (Ticket 04): debug read/highlight trigger for the active tab.
+  | (RunEnvelope & { type: "TEST_OBSERVE_ACTIVE_TAB" });
 
 // Worker -> Panel
 export type WorkerToPanelMessage =
@@ -110,7 +141,14 @@ export type WorkerToPanelMessage =
       last_error: string | null;
     })
   // TEMPORARY (Ticket 03): result for the side panel connection check button.
-  | (RunEnvelope & { type: "TEST_PING_RESULT"; result: PingResult });
+  | (RunEnvelope & { type: "TEST_PING_RESULT"; result: PingResult })
+  // TEMPORARY (Ticket 04): result for the side panel debug read/highlight button.
+  | (RunEnvelope & {
+      type: "TEST_OBSERVE_RESULT";
+      result: ObserveDebugResult;
+      count: number;
+      omitted_count: number;
+    });
 
 // Worker -> Content
 export type WorkerToContentMessage =
@@ -119,7 +157,9 @@ export type WorkerToContentMessage =
   | (RunEnvelope & { type: "GUIDE"; snapshot_id: string; action: Action; amber_warning: boolean })
   | (RunEnvelope & { type: "ACT"; snapshot_id: string; action: Action; resolved_value: string | null })
   | (RunEnvelope & { type: "CLEAR_CURSOR" })
-  | (RunEnvelope & { type: "CHECK_CONFIRM_TARGET"; binding: ConfirmBinding });
+  | (RunEnvelope & { type: "CHECK_CONFIRM_TARGET"; binding: ConfirmBinding })
+  // TEMPORARY (Ticket 04): debug observe that also highlights listed elements.
+  | (RunEnvelope & { type: "TEST_OBSERVE"; snapshot_id: string });
 
 // Content -> Worker
 export type ContentToWorkerMessage =
@@ -132,6 +172,12 @@ export type ContentToWorkerMessage =
       error: ErrorCode | null;
       state_changed: boolean;
       target_label: string | null;
+    })
+  // TEMPORARY (Ticket 04): debug observe count reply (no PageState over the bridge).
+  | (RunEnvelope & {
+      type: "TEST_OBSERVE_COUNT";
+      count: number;
+      omitted_count: number;
     });
 
 export type ExtensionMessage =
@@ -168,6 +214,16 @@ const PING_RESULTS: readonly PingResult[] = [
   "unsupported_page",
   "injection_failed",
 ];
+const OBSERVE_DEBUG_RESULTS: readonly ObserveDebugResult[] = [
+  ...PING_RESULTS,
+  "observe_failed",
+];
+const SENSITIVE_KINDS: readonly SensitiveKind[] = [
+  "password",
+  "otp",
+  "card",
+  "captcha",
+];
 const ERROR_CODES: readonly ErrorCode[] = [
   "occluded",
   "no_option",
@@ -196,7 +252,7 @@ const SCROLL_DIRECTIONS: readonly ScrollDirection[] = ["up", "down"];
 
 /** A run_id is a non-negative safe integer (incremented on Stop/Pause). */
 export function isValidRunId(value: unknown): value is RunId {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  return isNonNegativeInteger(value);
 }
 
 /**
@@ -253,6 +309,7 @@ export function validateMessage(value: unknown): MessageValidation {
     case "PONG":
     case "CLEAR_CURSOR":
     case "TEST_PING_ACTIVE_TAB":
+    case "TEST_OBSERVE_ACTIVE_TAB":
       return valid({ type: value.type, run_id });
     case "USER_REPLY":
       if (typeof value.text !== "string") {
@@ -309,6 +366,27 @@ export function validateMessage(value: unknown): MessageValidation {
         return invalid("TEST_PING_RESULT requires connected|unsupported_page|injection_failed");
       }
       return valid({ type: "TEST_PING_RESULT", run_id, result: value.result });
+    case "TEST_OBSERVE":
+      if (typeof value.snapshot_id !== "string") {
+        return invalid("TEST_OBSERVE requires snapshot_id string");
+      }
+      return valid({ type: "TEST_OBSERVE", run_id, snapshot_id: value.snapshot_id });
+    case "TEST_OBSERVE_RESULT":
+      if (!isOneOf(value.result, OBSERVE_DEBUG_RESULTS)) {
+        return invalid(
+          "TEST_OBSERVE_RESULT requires connected|unsupported_page|injection_failed|observe_failed",
+        );
+      }
+      if (!isNonNegativeInteger(value.count) || !isNonNegativeInteger(value.omitted_count)) {
+        return invalid("TEST_OBSERVE_RESULT requires non-negative integer counts");
+      }
+      return valid({
+        type: "TEST_OBSERVE_RESULT",
+        run_id,
+        result: value.result,
+        count: value.count,
+        omitted_count: value.omitted_count,
+      });
     case "OBSERVE":
       if (typeof value.snapshot_id !== "string") {
         return invalid("OBSERVE requires snapshot_id string");
@@ -405,6 +483,16 @@ export function validateMessage(value: unknown): MessageValidation {
         state_changed: value.state_changed,
         target_label: value.target_label,
       });
+    case "TEST_OBSERVE_COUNT":
+      if (!isNonNegativeInteger(value.count) || !isNonNegativeInteger(value.omitted_count)) {
+        return invalid("TEST_OBSERVE_COUNT requires non-negative integer counts");
+      }
+      return valid({
+        type: "TEST_OBSERVE_COUNT",
+        run_id,
+        count: value.count,
+        omitted_count: value.omitted_count,
+      });
     default:
       return invalid(`unknown message type: ${value.type}`);
   }
@@ -447,6 +535,10 @@ function isNumberArray(value: unknown): value is number[] {
     Array.isArray(value) &&
     value.every((item) => typeof item === "number" && Number.isFinite(item))
   );
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isOneOf<T extends string>(value: unknown, allowed: readonly T[]): value is T {
@@ -509,7 +601,40 @@ function isPageState(value: unknown): value is PageState {
     isRecord(value) &&
     typeof value.snapshot_id === "string" &&
     typeof value.url === "string" &&
-    typeof value.title === "string"
+    typeof value.title === "string" &&
+    isStringArray(value.headings) &&
+    isStringArray(value.alerts) &&
+    typeof value.text === "string" &&
+    isNonNegativeInteger(value.omitted_count) &&
+    typeof value.has_captcha === "boolean" &&
+    typeof value.has_payment_frame === "boolean" &&
+    isNonNegativeInteger(value.iframe_count) &&
+    Array.isArray(value.elements) &&
+    value.elements.every(isPageElement)
+  );
+}
+
+function isPageElement(value: unknown): value is PageElement {
+  return (
+    isRecord(value) &&
+    typeof value.id === "number" &&
+    Number.isSafeInteger(value.id) &&
+    value.id >= 1 &&
+    typeof value.tag === "string" &&
+    typeof value.role === "string" &&
+    isNullableString(value.input_type) &&
+    typeof value.label === "string" &&
+    isNullableString(value.value) &&
+    typeof value.filled === "boolean" &&
+    (value.checked === null || typeof value.checked === "boolean") &&
+    (value.expanded === null || typeof value.expanded === "boolean") &&
+    typeof value.disabled === "boolean" &&
+    typeof value.required === "boolean" &&
+    (value.options === null || isStringArray(value.options)) &&
+    typeof value.options_truncated === "boolean" &&
+    typeof value.in_viewport === "boolean" &&
+    (value.sensitive === null || isOneOf(value.sensitive, SENSITIVE_KINDS)) &&
+    (value.error === null || isOneOf(value.error, ERROR_CODES))
   );
 }
 
