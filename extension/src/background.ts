@@ -18,6 +18,7 @@ import {
   validateMessageForRun,
 } from "./core/messages";
 import { isRestrictedUrl } from "./core/restricted-urls";
+import { stripUrlQueryAndFragment } from "./core/page-observer";
 import {
   INITIAL_TASK_SESSION,
   fetchStepWithRetry,
@@ -29,7 +30,8 @@ import {
 
 // Match docs/edges.md silence threshold so a native alert/confirm cannot hang forever.
 const PING_TIMEOUT_MS = 10_000;
-const NAVIGATION_WAIT_MS = 5_000;
+// Browser navigation is separate from the content script's 5-second DOM settle.
+const NAVIGATION_WAIT_MS = 15_000;
 const BACKEND_URL = "http://127.0.0.1:8000";
 const SESSION_STATE_KEY = "task_session_state";
 const AMBER_WARNING = "This may submit or pay. Check first.";
@@ -40,6 +42,7 @@ type StateUpdatedMessage = Extract<WorkerToPanelMessage, { type: "STATE_UPDATED"
 // Service worker is the sole writer of storage.session; mirrors current run state in memory.
 let currentState: TaskSessionState = INITIAL_TASK_SESSION;
 let activeFetchAbort: AbortController | null = null;
+let activeNavigationWait: AbortController | null = null;
 // Only a genuine Guide step accepts page signals; GUIDE also renders Do warnings.
 let activeGuide: { runId: RunId; tabId: number; snapshotId: string } | null = null;
 let loadedFromSession = false;
@@ -112,6 +115,8 @@ function emitPanelState(state: TaskSessionState): void {
 function abortInFlightFetch(): void {
   activeFetchAbort?.abort();
   activeFetchAbort = null;
+  activeNavigationWait?.abort();
+  activeNavigationWait = null;
 }
 
 function sendClearCursor(tabId: number | null, runId: RunId): void {
@@ -220,6 +225,7 @@ async function sendToTabWithTimeout<T>(
   message: WorkerToContentMessage,
   timeoutResult: T,
   mapResponse: (response: unknown) => T,
+  documentId?: string,
 ): Promise<T> {
   let timerId: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<T>((resolve) => {
@@ -228,7 +234,7 @@ async function sendToTabWithTimeout<T>(
 
   try {
     const request = chrome.tabs
-      .sendMessage(tabId, message, { frameId: 0 })
+      .sendMessage(tabId, message, documentId ? { documentId } : { frameId: 0 })
       .then(mapResponse)
       .catch(() => mapResponse(undefined));
     return await Promise.race([request, timeoutPromise]);
@@ -248,6 +254,7 @@ async function observeTab(
   tabId: number,
   runId: RunId,
   snapshotId: string,
+  documentId?: string,
 ): Promise<PageState | null> {
   const message: WorkerToContentMessage = {
     type: "OBSERVE",
@@ -260,7 +267,7 @@ async function observeTab(
     if (!validated.ok || validated.message.type !== "PAGE_STATE" ||
         validated.message.page_state.snapshot_id !== snapshotId) return null;
     return validated.message.page_state;
-  });
+  }, documentId);
 }
 
 async function checkActionSafety(tabId: number, runId: RunId, action: Action) {
@@ -316,35 +323,75 @@ async function verifyConfirmEffect(tabId: number, binding: ConfirmBinding): Prom
   }
 }
 
-/** Wait briefly for a loading navigation instead of asking the outgoing document. */
-function waitForTabLoad(tab: chrome.tabs.Tab): Promise<chrome.tabs.Tab | null> {
+type NavigationResult =
+  | { kind: "ready"; tab: chrome.tabs.Tab }
+  | { kind: "closed" }
+  | { kind: "timeout" }
+  | { kind: "cancelled" };
+
+/** Wait for loading to finish; a still-pending navigation must never be read. */
+function waitForTabLoad(tab: chrome.tabs.Tab, signal: AbortSignal): Promise<NavigationResult> {
   const tabId = tab.id;
-  if (tabId === undefined || (tab.status !== "loading" && !tab.pendingUrl)) {
-    return Promise.resolve(tab);
-  }
+  if (signal.aborted) return Promise.resolve({ kind: "cancelled" });
+  if (tabId === undefined) return Promise.resolve({ kind: "closed" });
+  if (tab.status !== "loading" && !tab.pendingUrl) return Promise.resolve({ kind: "ready", tab });
   return new Promise((resolve) => {
-    const finish = (fresh: chrome.tabs.Tab | null): void => {
+    let finished = false;
+    const finish = (result: NavigationResult): void => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
-      resolve(fresh);
+      signal.removeEventListener("abort", onAbort);
+      resolve(result);
     };
-    const onUpdated = (id: number, change: chrome.tabs.OnUpdatedInfo, fresh: chrome.tabs.Tab): void => {
-      if (id === tabId && change.status === "complete") finish(fresh);
+    const onAbort = (): void => finish({ kind: "cancelled" });
+    const onUpdated = (id: number, _change: chrome.tabs.OnUpdatedInfo, fresh: chrome.tabs.Tab): void => {
+      if (id === tabId && fresh.status !== "loading" && !fresh.pendingUrl) {
+        finish({ kind: "ready", tab: fresh });
+      }
     };
     const onRemoved = (id: number): void => {
-      if (id === tabId) finish(null);
+      if (id === tabId) finish({ kind: "closed" });
     };
     const timer = setTimeout(() => {
-      void chrome.tabs.get(tabId).then(finish, () => finish(null));
+      void chrome.tabs.get(tabId).then((fresh) => {
+        // Never infer that an in-progress load committed merely because time ran out.
+        finish(fresh.pendingUrl || fresh.status === "loading"
+          ? { kind: "timeout" }
+          : { kind: "ready", tab: fresh });
+      }, () => finish({ kind: "closed" }));
     }, NAVIGATION_WAIT_MS);
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
+    signal.addEventListener("abort", onAbort, { once: true });
     // The tab may have finished before the listeners were registered.
     void chrome.tabs.get(tabId).then((fresh) => {
-      if (fresh.status !== "loading" && !fresh.pendingUrl) finish(fresh);
-    }, () => finish(null));
+      if (fresh.status !== "loading" && !fresh.pendingUrl) finish({ kind: "ready", tab: fresh });
+    }, () => finish({ kind: "closed" }));
   });
+}
+
+type TabDocument = { id: string; url: string };
+
+/** Chrome's identity distinguishes even same-URL full reloads. Read no page fields. */
+async function identifyDocument(tabId: number): Promise<TabDocument | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), PING_TIMEOUT_MS); });
+  try {
+    const identify = chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      injectImmediately: true,
+      func: () => document.URL,
+    }).then(([result]) => {
+      if (!result?.documentId || typeof result.result !== "string") return null;
+      return { id: result.documentId, url: result.result };
+    }).catch(() => null);
+    return await Promise.race([identify, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 function matchesActiveGuide(tabId: number | undefined, runId: RunId, snapshotId?: string): boolean {
@@ -461,16 +508,31 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   if (tabId === null || taskId === null || isRunStale(runId)) return;
 
   const snapshotId = `s-${runId}-${currentState.step + 1}`;
+  const requestId = crypto.randomUUID();
   let pageState: PageState | null = null;
+  let staleDocument = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const fetched = await chrome.tabs.get(tabId).catch(() => null);
     if (isRunStale(runId)) return;
-    const tab = fetched ? await waitForTabLoad(fetched) : null;
-    if (isRunStale(runId)) return;
-    if (!tab) {
+    if (!fetched) {
       await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
       return;
     }
+    const controller = new AbortController();
+    activeNavigationWait = controller;
+    const navigation = await waitForTabLoad(fetched, controller.signal);
+    if (activeNavigationWait === controller) activeNavigationWait = null;
+    if (isRunStale(runId)) return;
+    if (navigation.kind === "cancelled") return;
+    if (navigation.kind === "closed") {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      return;
+    }
+    if (navigation.kind === "timeout") {
+      await failRun(runId, "timeout", null, "The new page has not finished navigating. Wait for it to open, then restart the task.");
+      return;
+    }
+    const tab = navigation.tab;
     if (!tab.active) {
       await dispatch({ type: "TAB_SWITCHED", active_tab_id: -1 });
       return;
@@ -486,18 +548,61 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       if (isRunStale(runId)) return;
       if (result !== "connected") break;
     }
-    pageState = await observeTab(tabId, runId, snapshotId);
+    const originalDocument = await identifyDocument(tabId);
     if (isRunStale(runId)) return;
-    if (pageState) break;
+    const beforeRead = await chrome.tabs.get(tabId).catch(() => null);
+    if (isRunStale(runId)) return;
+    if (!beforeRead) {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      return;
+    }
+    if (!beforeRead.active) {
+      await dispatch({ type: "TAB_SWITCHED", active_tab_id: -1 });
+      return;
+    }
+    if (!originalDocument || beforeRead.pendingUrl || beforeRead.status === "loading" ||
+        beforeRead.url !== originalDocument.url) {
+      staleDocument = true;
+      continue;
+    }
+    const observed = await observeTab(tabId, runId, snapshotId, originalDocument.id);
+    if (isRunStale(runId)) return;
+    if (!observed) continue;
+
+    await dispatch({ type: "SET_REQUEST_ID", run_id: runId, request_id: requestId });
+    if (isRunStale(runId)) return;
+
+    // Recheck after observation AND persistence, immediately before the POST.
+    // Never accept a reply from a previous document, even at the same URL.
+    const liveDocument = await identifyDocument(tabId);
+    if (isRunStale(runId)) return;
+    const beforePost = await chrome.tabs.get(tabId).catch(() => null);
+    if (isRunStale(runId)) return;
+    if (!beforePost) {
+      await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
+      return;
+    }
+    if (!beforePost.active) {
+      await dispatch({ type: "TAB_SWITCHED", active_tab_id: -1 });
+      return;
+    }
+    if (beforePost.pendingUrl || beforePost.status === "loading" || !liveDocument ||
+        liveDocument.id !== originalDocument.id || liveDocument.url !== originalDocument.url ||
+        beforePost.url !== liveDocument.url ||
+        observed.url !== stripUrlQueryAndFragment(liveDocument.url)) {
+      staleDocument = true;
+      continue;
+    }
+    pageState = observed;
+    break;
   }
   if (!pageState) {
-    await failRun(runId, "not_found", null, "Could not read interactive elements from this page.", "Failed: could not read page");
+    await failRun(runId, staleDocument ? "stale_snapshot" : "not_found", null,
+      staleDocument
+        ? "The page changed before I could read it safely. Wait for navigation to finish, then restart the task."
+        : "Could not read interactive elements from this page.");
     return;
   }
-
-  const requestId = crypto.randomUUID();
-  await dispatch({ type: "SET_REQUEST_ID", run_id: runId, request_id: requestId });
-  if (isRunStale(runId)) return;
 
   abortInFlightFetch();
   const controller = new AbortController();
