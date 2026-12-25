@@ -22,6 +22,8 @@ class LLMProvider(Protocol):
         history: list[HistoryEntry],
         user_reply: str | None,
         profile_keys: list[str],
+        *,
+        retry_error: str | None = None,
     ) -> tuple[Action, Usage]: ...
 
 
@@ -40,6 +42,8 @@ class FakeLLMProvider:
         history: list[HistoryEntry],
         user_reply: str | None,
         profile_keys: list[str],
+        *,
+        retry_error: str | None = None,
     ) -> tuple[Action, Usage]:
         self.calls.append(
             {
@@ -48,6 +52,7 @@ class FakeLLMProvider:
                 "history": list(history),
                 "user_reply": user_reply,
                 "profile_keys": list(profile_keys),
+                "retry_error": retry_error,
             }
         )
         if self._actions:

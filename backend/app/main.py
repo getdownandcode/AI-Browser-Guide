@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.config import Settings, load_settings
-from app.engine import AgentEngine, ConflictError, TaskNotFoundError
+from app.engine import AgentEngine, ConflictError, ModelOutputError, TaskNotFoundError
 from app.llm import FakeLLMProvider, LLMProvider
 from app.models import (
     CreateTaskRequest,
@@ -77,6 +77,11 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ModelOutputError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": str(exc), "failure_reason": "model_error"},
+            )
 
     @app.post("/tasks/{task_id}/end", response_model=EndTaskResponse)
     def end_task(task_id: UUID, payload: EndTaskRequest) -> EndTaskResponse:
