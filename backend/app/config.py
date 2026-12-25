@@ -18,6 +18,10 @@ class Settings:
     port: int = 8000
     llm_provider: str = "fake"
     llm_model: str = "fake-default"
+    llm_fallbacks: str = ""
+    openrouter_api_key: str = ""
+    groq_api_key: str = ""
+    gemini_api_key: str = ""
 
     @property
     def allowed_hosts(self) -> frozenset[str]:
@@ -39,4 +43,8 @@ def load_settings() -> Settings:
         port=int(os.getenv("PORT", "8000")),
         llm_provider=os.getenv("LLM_PROVIDER", "fake").strip().lower() or "fake",
         llm_model=os.getenv("LLM_MODEL", "fake-default").strip() or "fake-default",
+        llm_fallbacks=os.getenv("LLM_FALLBACKS", "").strip(),
+        openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip(),
+        groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
+        gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
     )

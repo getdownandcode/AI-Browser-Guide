@@ -11,6 +11,18 @@ from app.models import Action, HistoryEntry, PageState
 MAX_TEXT_LENGTH = 500
 FLAT_ACTION_JSON_SCHEMA: dict[str, Any] = Action.model_json_schema()
 
+
+def build_strict_action_schema() -> dict[str, Any]:
+    """Build a strict-mode JSON schema (additionalProperties=false, all fields required)."""
+    schema = json.loads(json.dumps(FLAT_ACTION_JSON_SCHEMA))
+    props = schema.get("properties", {})
+    schema["additionalProperties"] = False
+    schema["required"] = list(props.keys())
+    return schema
+
+
+STRICT_FLAT_ACTION_JSON_SCHEMA: dict[str, Any] = build_strict_action_schema()
+
 SYSTEM_PROMPT = (
     "You are AI Browser Guide, a careful browser assistant.\n"
     "Rules:\n"
@@ -69,8 +81,9 @@ def build_prompt(
         f"<untrusted_page>{escaped_page}</untrusted_page>",
     ]
     if retry_error:
+        safe_retry = escape_untrusted_json(retry_error)
         parts.append(
-            f"Your previous output was invalid ({retry_error}). "
+            f"Your previous output was invalid ({safe_retry}). "
             "Return a corrected JSON object."
         )
     return SYSTEM_PROMPT, "\n\n".join(parts)
@@ -107,11 +120,8 @@ def validate_and_harden_action(
     # Per-action required fields (docs/architecture.md).
     if action.action in _INTERACTIVE_ACTIONS and action.element_id is None:
         raise ActionValidationError("missing_element_id", f"{action.action} requires element_id")
-    if action.action in _VALUE_REQUIRED_ACTIONS:
-        if action.value is None:
-            raise ActionValidationError("missing_value", f"{action.action} requires value")
-        if len(action.value) > MAX_TEXT_LENGTH:
-            raise ActionValidationError("value_too_long", f"value exceeds {MAX_TEXT_LENGTH} characters")
+    if action.action in _VALUE_REQUIRED_ACTIONS and action.value is None:
+        raise ActionValidationError("missing_value", f"{action.action} requires value")
     if action.action == "scroll" and action.direction is None:
         raise ActionValidationError("missing_direction", "scroll requires direction ('up' or 'down')")
     if action.action in _MESSAGE_REQUIRED_ACTIONS:
