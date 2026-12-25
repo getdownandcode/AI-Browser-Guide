@@ -80,7 +80,7 @@ class Action(BaseModel):
     snapshot_id: str
     action: ActionType
     element_id: int | None = None
-    value: str | None = None
+    value: str | None = Field(default=None, max_length=500)
     reason: str = ""
     risk: RiskLevel = "low"
     risk_reasons: list[str] = Field(default_factory=list)

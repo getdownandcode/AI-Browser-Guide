@@ -18,9 +18,11 @@ from app.models import (
     StepRequest,
     StepResponse,
 )
+from app.prompt import ActionValidationError, validate_and_harden_action
 
 TERMINAL_STATUSES = frozenset({"done", "failed", "stopped"})
 HISTORY_LIMIT = 8
+MAX_VALIDATION_ATTEMPTS = 2
 
 
 class TaskNotFoundError(Exception):
@@ -28,6 +30,10 @@ class TaskNotFoundError(Exception):
 
 
 class ConflictError(Exception):
+    pass
+
+
+class ModelOutputError(Exception):
     pass
 
 
@@ -132,15 +138,17 @@ class AgentEngine:
                     goal, site, status = task_row
 
                     cur.execute(
-                        "SELECT task_id, step, action FROM steps WHERE request_id = %s",
+                        "SELECT task_id, step, action, error FROM steps WHERE request_id = %s",
                         (request.request_id,),
                     )
                     existing = cur.fetchone()
                     if existing is not None:
-                        existing_task_id, existing_step, existing_action = existing
+                        existing_task_id, existing_step, existing_action, existing_error = existing
                         if existing_task_id != task_id:
                             raise ConflictError("request_id already belongs to another task")
                         if existing_action is None:
+                            if existing_error == "model_error":
+                                raise ModelOutputError("model_error (stored result for request_id)")
                             raise ConflictError("request_id is already in flight")
                         return _Reservation(
                             replay=StepResponse(
@@ -183,19 +191,22 @@ class AgentEngine:
                 conn.rollback()
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT task_id, step, action FROM steps WHERE request_id = %s",
+                        "SELECT task_id, step, action, error FROM steps WHERE request_id = %s",
                         (request.request_id,),
                     )
                     existing = cur.fetchone()
-                if existing is not None and existing[0] == task_id and existing[2] is not None:
-                    return _Reservation(
-                        replay=StepResponse(
+                if existing is not None and existing[0] == task_id:
+                    if existing[2] is not None:
+                        return _Reservation(
+                            replay=StepResponse(
+                                step=existing[1],
+                                action=Action.model_validate(existing[2]),
+                            ),
                             step=existing[1],
-                            action=Action.model_validate(existing[2]),
-                        ),
-                        step=existing[1],
-                        goal="",
-                    )
+                            goal="",
+                        )
+                    if existing[3] == "model_error":
+                        raise ModelOutputError("model_error (stored result for request_id)") from None
                 raise ConflictError("request_id conflict") from None
 
     def step(self, task_id: UUID, request: StepRequest) -> StepResponse:
@@ -208,23 +219,57 @@ class AgentEngine:
             with conn.cursor() as cur:
                 history = _load_history(cur, task_id)
 
-        action, usage = self._llm.decide(
-            goal=reservation.goal,
-            page=request.page,
-            history=history,
-            user_reply=request.user_reply,
-            profile_keys=self._profile_keys.get(task_id, []),
-        )
+        profile_keys = self._profile_keys.get(task_id, [])
+        retry_error: str | None = None
+        last_error: ActionValidationError | None = None
+        validated_action: Action | None = None
+        total_latency_ms = 0
+        total_input_tokens = 0
+        total_output_tokens = 0
+        last_model_used: str | None = None
+
+        for attempt in range(MAX_VALIDATION_ATTEMPTS):
+            raw_action, usage = self._llm.decide(
+                goal=reservation.goal,
+                page=request.page,
+                history=history,
+                user_reply=request.user_reply,
+                profile_keys=profile_keys,
+                retry_error=retry_error if attempt > 0 else None,
+            )
+            last_model_used = usage.model_used
+            total_latency_ms += usage.latency_ms
+            total_input_tokens += usage.input_tokens
+            total_output_tokens += usage.output_tokens
+            try:
+                validated_action = validate_and_harden_action(
+                    raw_action, request.page, profile_keys
+                )
+                break
+            except ActionValidationError as exc:
+                last_error = exc
+                retry_error = f"{exc.code}: {exc}"
+
+        if validated_action is None:
+            self._record_model_error(
+                request.request_id,
+                task_id,
+                last_model_used,
+                total_latency_ms,
+                total_input_tokens,
+                total_output_tokens,
+            )
+            raise ModelOutputError(
+                f"model_error after {MAX_VALIDATION_ATTEMPTS} attempts: {last_error}"
+            )
 
         target = next(
-            (el for el in request.page.elements if el.id == action.element_id),
+            (el for el in request.page.elements if el.id == validated_action.element_id),
             None,
         )
         target_label = target.label if target is not None else None
         is_sensitive_target = target is not None and target.sensitive is not None
-        # Never persist or return typed values targeting sensitive controls.
-        stored_action = action.model_copy(update={"value": None}) if is_sensitive_target else action
-        value_used = None if is_sensitive_target else stored_action.value
+        value_used = None if is_sensitive_target else validated_action.value
 
         with psycopg.connect(self._database_url) as conn:
             with conn.cursor() as cur:
@@ -241,20 +286,46 @@ class AgentEngine:
                     WHERE request_id = %s AND task_id = %s
                     """,
                     (
-                        json.dumps(stored_action.model_dump(mode="json")),
-                        usage.model_used,
+                        json.dumps(validated_action.model_dump(mode="json")),
+                        last_model_used,
                         target_label,
                         value_used,
-                        usage.latency_ms,
-                        usage.input_tokens,
-                        usage.output_tokens,
+                        total_latency_ms,
+                        total_input_tokens,
+                        total_output_tokens,
                         request.request_id,
                         task_id,
                     ),
                 )
             conn.commit()
 
-        return StepResponse(step=reservation.step, action=stored_action)
+        return StepResponse(step=reservation.step, action=validated_action)
+
+    def _record_model_error(
+        self,
+        request_id: UUID,
+        task_id: UUID,
+        model_used: str | None,
+        latency_ms: int,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> None:
+        with psycopg.connect(self._database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE steps
+                    SET model_used = %s,
+                        success = FALSE,
+                        error = 'model_error',
+                        latency_ms = %s,
+                        input_tokens = %s,
+                        output_tokens = %s
+                    WHERE request_id = %s AND task_id = %s
+                    """,
+                    (model_used, latency_ms, input_tokens, output_tokens, request_id, task_id),
+                )
+            conn.commit()
 
     def end_task(self, task_id: UUID, request: EndTaskRequest) -> None:
         with psycopg.connect(self._database_url) as conn:
