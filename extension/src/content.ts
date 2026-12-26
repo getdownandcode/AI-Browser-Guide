@@ -3,6 +3,7 @@ import { isTrustedExtensionSender, validateMessage } from "./core/messages";
 import { isConfirmTargetAvailable, isConfirmTargetCurrent } from "./core/confirm";
 import { composedParent, observe, readVisibleFrameFlags, type ObserveResult } from "./core/page-observer";
 import { describeConfirmTarget } from "./content-confirm";
+import { normalizeProfile, resolveProfileValue } from "./core/profile";
 import { clearCursor, showCursor } from "./content-cursor";
 import { isUnwatchableGuideTarget, waitForDomQuiet, watchGuideSignal } from "./content-guide";
 import { actuate } from "./content-actuator";
@@ -56,6 +57,8 @@ if (!window.__aiBrowserGuideContentLoaded) {
   });
   // WeakMap keeps marked nodes sticky across show-password toggles without leaking detached nodes.
   const stickySensitive = new WeakMap<Element, SensitiveKind>();
+  // Keep outbound values masked even when a filled field is edited later.
+  const profileFilled = new WeakMap<Element, string>();
 
   const resolveTarget = (elementId: number): Element | null => {
     if (!activeSnapshot) return null;
@@ -113,6 +116,11 @@ if (!window.__aiBrowserGuideContentLoaded) {
           return;
         }
         activeSnapshot = observe(document, { snapshotId: snapshot_id, stickySensitive });
+        for (const item of activeSnapshot.pageState.elements) {
+          const node = activeSnapshot.elementMap.get(item.id)?.deref();
+          const placeholder = node ? profileFilled.get(node) : undefined;
+          if (placeholder && item.sensitive === null) item.value = placeholder;
+        }
         observationRunId = run_id;
         observationUrl = location.href;
         const pageStateMessage: ContentToWorkerMessage = {
@@ -148,7 +156,8 @@ if (!window.__aiBrowserGuideContentLoaded) {
       sendResponse(countMessage);
     }
 
-    if (result.message.type === "CHECK_ACTION_SAFETY") {
+    if (result.message.type === "CHECK_ACTION_SAFETY" || result.message.type === "CHECK_PROFILE_TARGET") {
+      const profileCheck = result.message.type === "CHECK_PROFILE_TARGET";
       const { run_id, snapshot_id, action } = result.message;
       approval = null;
       const reply: Extract<ContentToWorkerMessage, { type: "ACTION_SAFETY_RESULT" }> = {
@@ -171,9 +180,10 @@ if (!window.__aiBrowserGuideContentLoaded) {
             sendResponse(reply);
             return false;
           }
-          reply.status = target.needsConfirm ? "confirm" : "clear";
+          const needsBinding = profileCheck || target.needsConfirm;
+          reply.status = needsBinding ? "confirm" : "clear";
           if (target.needsConfirm) reply.target_label = target.targetLabel;
-          if (target.needsConfirm && isConfirmTargetAvailable(target)) {
+          if (needsBinding && isConfirmTargetAvailable(target)) {
             const binding = { run_id, snapshot_id, element_id: id, url: observationUrl, fingerprint: target.fingerprint };
             confirmation = { action, binding, target };
             reply.binding = binding;
@@ -232,6 +242,9 @@ if (!window.__aiBrowserGuideContentLoaded) {
       const controller = new AbortController();
       activeAct = controller;
       const original = node ? describeConfirmTarget(node, action) : null;
+      const profileAction = (action.action === "type" || action.action === "select") &&
+        /\{\{\s*profile\./.test(action.value ?? "");
+      let profileValueValidated = false;
       const privateNode = (target: Element): boolean => {
         if (isUnwatchableGuideTarget(target, stickySensitive)) return true;
         // Labels can activate a control that is absent from the observed map.
@@ -245,7 +258,9 @@ if (!window.__aiBrowserGuideContentLoaded) {
         if (!current() || controller.signal.aborted || document.hidden) return "stale_snapshot";
         const frames = readVisibleFrameFlags(document);
         if (frames.has_payment_frame) return "blocked_by_safety";
-        if ((action.action === "type" || action.action === "select") && resolved_value !== (action.value ?? null)) return "blocked_by_safety";
+        if (action.action === "type" || action.action === "select") {
+          if (profileAction ? !profileValueValidated : resolved_value !== (action.value ?? null)) return "blocked_by_safety";
+        }
         if (!node) return action.action === "scroll" && action.element_id == null ? null : "not_found";
         if (!node.isConnected || node.ownerDocument !== document) return "not_found";
         if (listed?.sensitive != null || listed?.input_type === "file" || snapshot?.triggerMap.has(action.element_id!) ||
@@ -267,8 +282,32 @@ if (!window.__aiBrowserGuideContentLoaded) {
             live.activationNode !== original.activationNode)) return "stale_snapshot";
         return null;
       };
-      void actuate({ action, target: node, value: resolved_value, signal: controller.signal, stickySensitive, guard })
-        .then(reply).catch(() => reply({ success: false, error: "value_rejected", state_changed: false }))
+      const execute = async (): Promise<void> => {
+        if (profileAction) {
+          // The worker owns session approvals. Independently verify the locally
+          // resolved value here before any cursor, focus, or DOM operation.
+          try {
+            const stored = await chrome.storage.local.get("profile");
+            if (!current() || controller.signal.aborted) {
+              reply({ success: false, error: "stale_snapshot", state_changed: false });
+              return;
+            }
+            const resolved = resolveProfileValue(action.value!, normalizeProfile(stored.profile));
+            profileValueValidated = Boolean(resolved && resolved.keys.length > 0 &&
+              resolved.value === resolved_value && new URL(observationUrl).origin === location.origin);
+          } catch {
+            profileValueValidated = false;
+          }
+          if (!profileValueValidated) {
+            reply({ success: false, error: "blocked_by_safety", state_changed: false });
+            return;
+          }
+        }
+        const outcome = await actuate({ action, target: node, value: resolved_value, signal: controller.signal, stickySensitive, guard });
+        if (outcome.success && profileAction && node) profileFilled.set(node, action.value!);
+        reply(outcome);
+      };
+      void execute().catch(() => reply({ success: false, error: "value_rejected", state_changed: false }))
         .finally(() => { if (activeAct === controller) activeAct = null; });
       return true;
     }

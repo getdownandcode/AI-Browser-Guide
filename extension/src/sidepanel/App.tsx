@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { MeadowRiseBackdrop } from "../components/ui/meadow-rise-backdrop";
+import { ProfileEditor } from "./ProfileEditor";
 import type {
   ConfirmBinding,
   ConfirmDecision,
@@ -461,6 +462,8 @@ export function App() {
             </div>
           )}
         </div>
+
+        <ProfileEditor />
 
         <div className="utility">
           <div className="utility-rule" aria-hidden="true" />
