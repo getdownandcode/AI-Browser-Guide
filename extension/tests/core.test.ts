@@ -26,6 +26,7 @@ import {
   classifySensitiveText,
   createElementMap,
   createSnapshotId,
+  hashPageState,
   isSensitiveValueText,
   normalizeWhitespace,
   observe,
@@ -43,7 +44,9 @@ import {
   validateMessageForRun,
 } from "../src/core/messages.ts";
 import {
+  CONTENT_SILENCE_MESSAGE,
   INITIAL_TASK_SESSION,
+  buildStepPayload,
   fetchStepWithRetry,
   reduceTask,
 } from "../src/core/task-controller.ts";
@@ -2364,6 +2367,176 @@ test("only a newly tracked opener popup defers its first complete blank document
   assert.deepEqual(reduceTask(opened, { type: "POPUP_READY", run_id: 2, tab_id: 3 }).effects, []);
   assert.deepEqual(reduceTask(opened, { type: "POPUP_READY", run_id: 3, tab_id: 3 }).nextState.pending_initial_popup_ids, []);
   assert.deepEqual(reduceTask(opened, { type: "TAB_CLOSED", tab_id: 3 }).nextState.pending_initial_popup_ids, []);
+});
+
+test("hashPageState is stable across observations and reflects visible page changes", () => {
+  const element = {
+    id: 1, tag: "input", role: "textbox", input_type: "text", label: "From",
+    value: "Mysuru", filled: true, checked: null, expanded: null, disabled: false,
+    required: false, options: null, options_truncated: false, in_viewport: true,
+    sensitive: null, error: null,
+  };
+  const page = {
+    snapshot_id: "s1", url: "https://example.test/search", title: "Search",
+    headings: ["Buses"], alerts: [], text: "From Mysuru", omitted_count: 0,
+    has_captcha: false, has_payment_frame: false, iframe_count: 0, elements: [element],
+  };
+  const baseline = hashPageState(page);
+  assert.notEqual(hashPageState(page, 0, 100), baseline);
+  assert.match(baseline, /^[0-9a-f]{8}$/);
+  assert.equal(hashPageState({ ...page, snapshot_id: "s2", title: "Changed title", omitted_count: 4 }), baseline);
+  assert.notEqual(hashPageState({ ...page, url: "https://example.test/results" }), baseline);
+  assert.notEqual(hashPageState({ ...page, text: "From Bengaluru" }), baseline);
+  assert.notEqual(hashPageState({ ...page, headings: ["Trains"] }), baseline);
+  assert.notEqual(hashPageState({ ...page, alerts: ["No buses"] }), baseline);
+  for (const change of [
+    { role: "combobox" }, { label: "To" }, { value: "Bengaluru" },
+    { checked: true }, { expanded: true },
+  ]) {
+    assert.notEqual(
+      hashPageState({ ...page, elements: [{ ...element, ...change }] }),
+      baseline,
+      JSON.stringify(change),
+    );
+  }
+});
+
+test("ask_user replies and Continue report previous state changes and user_reply", () => {
+  const running = {
+    ...INITIAL_TASK_SESSION,
+    task_id: "t-question", tab_id: 10, status: "running" as const,
+    run_id: 4, mode: "guide" as const,
+  };
+  const asked = reduceTask(running, {
+    type: "ASK_USER", run_id: 4, step: 3, message: "Which departure?",
+    log_entry: "Step 3: ask_user — Which departure?", page_hash: "hash-before",
+  });
+  assert.equal(asked.nextState.status, "waiting_user");
+  assert.equal(asked.nextState.reason, "question");
+  assert.equal(asked.nextState.pending_page_hash, "hash-before");
+
+  // Only a question accepts a reply, and only up to 500 characters.
+  assert.deepEqual(reduceTask(asked.nextState, {
+    type: "USER_ACTED", run_id: 4, snapshot_id: "s-4-3",
+  }).effects, []);
+  assert.deepEqual(reduceTask(asked.nextState, {
+    type: "USER_REPLY", run_id: 4, text: "a".repeat(MAX_TEXT_LENGTH + 1),
+  }).effects, []);
+  const replied = reduceTask(asked.nextState, {
+    type: "USER_REPLY", run_id: 4, text: "The 8:15 bus",
+  });
+  assert.equal(replied.nextState.status, "running");
+  assert.equal(replied.nextState.run_id, 5);
+  assert.equal(replied.nextState.pending_page_hash, null);
+  assert.ok(replied.nextState.pending_result);
+  assert.ok(!replied.nextState.ui_log.join(" ").includes("8:15"));
+  const sent = reduceTask(replied.nextState, { type: "RESULT_SENT", run_id: 5 });
+  const blocked = reduceTask(sent.nextState, { type: "CONTENT_SILENT", run_id: 5 });
+  const retry = reduceTask(blocked.nextState, { type: "CONTINUE", run_id: 6 });
+  assert.equal(retry.nextState.pending_result, null);
+  assert.deepEqual(buildStepPayload(replied.nextState.pending_result, "hash-before"), {
+    previous: { step: 3, success: true, error: null, state_changed: false },
+    user_reply: "The 8:15 bus",
+  });
+  assert.deepEqual(buildStepPayload(replied.nextState.pending_result, "hash-after"), {
+    previous: { step: 3, success: true, error: null, state_changed: true },
+    user_reply: "The 8:15 bus",
+  });
+
+  // Continue on a question sends user_reply: null and compares page hashes.
+  const continued = reduceTask(asked.nextState, { type: "CONTINUE", run_id: 4 });
+  assert.equal(continued.nextState.status, "running");
+  assert.ok(continued.nextState.pending_result);
+  assert.deepEqual(buildStepPayload(continued.nextState.pending_result, "hash-after"), {
+    previous: { step: 3, success: true, error: null, state_changed: true },
+    user_reply: null,
+  });
+  assert.equal(reduceTask(asked.nextState, {
+    type: "USER_REPLY", run_id: 4, text: "b".repeat(MAX_TEXT_LENGTH),
+  }).nextState.status, "running");
+
+  // The next model action replaces the unreported result and baseline.
+  const nextStep = reduceTask(continued.nextState, {
+    type: "GUIDE_STEP", run_id: 5, step: 4,
+    action: { snapshot_id: "s-5-4", action: "click", element_id: 1 },
+    amber_warning: false, message: "Click Search", log_entry: "Step 4: click",
+    page_hash: "hash-next",
+  });
+  assert.equal(nextStep.nextState.pending_result, null);
+  const nextContinue = reduceTask(nextStep.nextState, { type: "CONTINUE", run_id: 5 });
+  assert.deepEqual(buildStepPayload(nextContinue.nextState.pending_result, "hash-next"), {
+    previous: { step: 4, success: true, error: null, state_changed: false },
+    user_reply: null,
+  });
+});
+
+test("rejected Confirm reports user_rejected and 10s silence offers Continue recovery", () => {
+  const waiting = {
+    ...INITIAL_TASK_SESSION,
+    task_id: "t-safety", tab_id: 10, status: "waiting_user" as const,
+    reason: "safety" as const, run_id: 7, step: 2, pending_page_hash: "before",
+    pending_confirm: {
+      run_id: 7, snapshot_id: "s7", element_id: 2,
+      url: "https://example.test/", fingerprint: "submit",
+    },
+  };
+  const rejected = reduceTask(waiting, { type: "CONFIRM", run_id: 7, decision: "reject" });
+  assert.ok(rejected.nextState.pending_result);
+  assert.deepEqual(buildStepPayload(rejected.nextState.pending_result, "before"), {
+    previous: { step: 2, success: false, error: "user_rejected", state_changed: false },
+    user_reply: null,
+  });
+
+  const running = {
+    ...INITIAL_TASK_SESSION,
+    task_id: "t-silent", tab_id: 10, status: "running" as const, run_id: 9,
+    request_id: "req-in-flight", pending_page_hash: "old",
+  };
+  const silent = reduceTask(running, { type: "CONTENT_SILENT", run_id: 9 });
+  assert.equal(silent.nextState.status, "waiting_user");
+  assert.equal(silent.nextState.reason, "guide_action");
+  assert.equal(silent.nextState.message, CONTENT_SILENCE_MESSAGE);
+  assert.equal(CONTENT_SILENCE_MESSAGE, "Close any dialog, then press Continue");
+  assert.equal(silent.nextState.last_error, "timeout");
+  assert.equal(silent.nextState.request_id, null);
+  assert.equal(silent.nextState.run_id, 10);
+  assert.ok(silent.effects.some((effect) => effect.type === "ABORT_FETCH"));
+  assert.ok(silent.effects.some((effect) => effect.type === "CLEAR_CURSOR"));
+  assert.deepEqual(reduceTask(silent.nextState, { type: "CONTENT_SILENT", run_id: 9 }).effects, []);
+
+  const retried = reduceTask(silent.nextState, { type: "CONTINUE", run_id: 10 });
+  assert.equal(retried.nextState.status, "running");
+  assert.equal(retried.nextState.run_id, 11);
+  assert.equal(retried.nextState.request_id, null);
+  assert.ok(retried.effects.some((effect) => effect.type === "REQUEST_STEP" && effect.run_id === 11));
+});
+
+test("Pause freezes pending work and Resume re-observes with a new request", () => {
+  const running = {
+    ...INITIAL_TASK_SESSION,
+    task_id: "t-pause", tab_id: 10, status: "running" as const, run_id: 2,
+    request_id: "req-2",
+    pending_result: {
+      step: 1, success: true, error: null, page_hash: "before", user_reply: "Friday",
+    },
+  };
+  const paused = reduceTask(running, { type: "PAUSE" });
+  assert.equal(paused.nextState.status, "paused");
+  assert.equal(paused.nextState.run_id, 3);
+  assert.equal(paused.nextState.request_id, null);
+  assert.deepEqual(paused.nextState.pending_result, running.pending_result);
+  assert.ok(paused.effects.some((effect) => effect.type === "ABORT_FETCH"));
+  assert.deepEqual(reduceTask(paused.nextState, { type: "PAUSE" }).effects, []);
+
+  const resumed = reduceTask(paused.nextState, { type: "RESUME" });
+  assert.equal(resumed.nextState.status, "running");
+  assert.equal(resumed.nextState.run_id, 4);
+  assert.equal(resumed.nextState.request_id, null);
+  assert.ok(resumed.effects.some((effect) => effect.type === "REQUEST_STEP" && effect.run_id === 4));
+  assert.deepEqual(buildStepPayload(resumed.nextState.pending_result, "after"), {
+    previous: { step: 1, success: true, error: null, state_changed: true },
+    user_reply: "Friday",
+  });
 });
 
 test("only the active tab in the currently focused browser window qualifies", async () => {

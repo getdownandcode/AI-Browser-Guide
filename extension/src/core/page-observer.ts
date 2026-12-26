@@ -125,6 +125,33 @@ export function stripUrlQueryAndFragment(url: string): string {
   return cut === -1 ? trimmed : trimmed.slice(0, cut);
 }
 
+/**
+ * Stable page hash for before/after change checks (docs/edges.md).
+ * Excludes snapshot_id and other observation-only fields so unchanged pages match.
+ */
+export function hashPageState(page: PageState, scrollX = 0, scrollY = 0): string {
+  const canonical = JSON.stringify([
+    page.url,
+    page.elements.map((element) => [
+      element.role,
+      element.label,
+      element.value,
+      element.checked,
+      element.expanded,
+    ]),
+    page.headings,
+    page.alerts,
+    page.text,
+    scrollX, scrollY,
+  ]);
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < canonical.length; index += 1) {
+    hash ^= canonical.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
 /** Pick the first non-empty label candidate in docs/edges.md priority order. */
 export function chooseLabel(candidates: LabelCandidates): string {
   return firstLabel(LABEL_PRIORITY.map((key) => () => candidates[key]));

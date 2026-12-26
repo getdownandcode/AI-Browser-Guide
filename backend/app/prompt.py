@@ -32,6 +32,9 @@ SYSTEM_PROMPT = (
     "- Choose exactly one action from: click, type, select, scroll, ask_user, done, fail.\n"
     "- Per-action requirements: click/type/select need element_id; type/select need value; "
     "scroll needs direction ('up' or 'down'); ask_user/done/fail need message.\n"
+    '- For "How do I ...?" tasks, return done once the target form is visible, '
+    'with a message saying what the user does next (e.g. for "How do I change my password here?", '
+    "stop at the visible change password form and tell the user to complete and submit it themselves).\n"
     "- Never invent element_id values and never target disabled elements for click/type/select.\n"
     "- Use {{profile.key}} placeholders ONLY for keys listed in `profile_keys`, and ONLY in `type` or `select`.\n"
     "- Copy `snapshot_id` verbatim from the current page.\n"

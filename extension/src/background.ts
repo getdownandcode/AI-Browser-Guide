@@ -21,10 +21,11 @@ import {
   validateMessageForRun,
 } from "./core/messages";
 import { isRestrictedUrl } from "./core/restricted-urls";
-import { stripUrlQueryAndFragment } from "./core/page-observer";
+import { hashPageState, stripUrlQueryAndFragment } from "./core/page-observer";
 import { canReadTabDocument, isInitialBlankDocument, resolveFocusedTabId } from "./core/tab-lifecycle";
 import {
   INITIAL_TASK_SESSION,
+  buildStepPayload,
   fetchStepWithRetry,
   reduceTask,
   type TaskEffect,
@@ -41,6 +42,7 @@ const SESSION_STATE_KEY = "task_session_state";
 const AMBER_WARNING = "This may submit or pay. Check first.";
 
 type PingAttempt = "pong" | "missing" | "timeout";
+type PingTabResult = PingResult | "timeout";
 type StateUpdatedMessage = Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>;
 
 // Service worker is the sole writer of storage.session; mirrors current run state in memory.
@@ -216,7 +218,7 @@ async function runEffect(effect: TaskEffect, transitionRunId: RunId): Promise<vo
   }
 }
 
-async function pingTab(tab: chrome.tabs.Tab, runId: RunId): Promise<PingResult> {
+async function pingTab(tab: chrome.tabs.Tab, runId: RunId): Promise<PingTabResult> {
   if (tab.id === undefined || isRestrictedUrl(tab.url)) {
     return "unsupported_page";
   }
@@ -224,7 +226,7 @@ async function pingTab(tab: chrome.tabs.Tab, runId: RunId): Promise<PingResult> 
   const ping: WorkerToContentMessage = { type: "PING", run_id: runId };
   const firstAttempt = await pingContentScript(tab.id, ping);
   if (firstAttempt === "pong") return "connected";
-  if (firstAttempt === "timeout") return "injection_failed";
+  if (firstAttempt === "timeout") return "timeout";
 
   try {
     const freshTab = await chrome.tabs.get(tab.id);
@@ -234,43 +236,51 @@ async function pingTab(tab: chrome.tabs.Tab, runId: RunId): Promise<PingResult> 
   }
 
   try {
-    await chrome.scripting.executeScript({
+    const injected = await withTabDeadline(chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ["content.js"],
-    });
+    }));
+    if (injected === "timeout") return "timeout";
   } catch (error) {
     console.warn("Could not inject content script:", error);
     return "injection_failed";
   }
 
-  return (await pingContentScript(tab.id, ping)) === "pong" ? "connected" : "injection_failed";
+  const secondAttempt = await pingContentScript(tab.id, ping);
+  if (secondAttempt === "pong") return "connected";
+  return secondAttempt === "timeout" ? "timeout" : "injection_failed";
 }
 
-async function sendToTabWithTimeout<T>(
-  tabId: number,
-  message: WorkerToContentMessage,
-  timeoutResult: T,
-  mapResponse: (response: unknown) => T,
-  documentId?: string,
-): Promise<T> {
-  let timerId: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<T>((resolve) => {
-    timerId = setTimeout(() => resolve(timeoutResult), PING_TIMEOUT_MS);
-  });
+function asPingResult(result: PingTabResult): PingResult {
+  return result === "timeout" ? "injection_failed" : result;
+}
 
+/** A blocked renderer cannot answer messages or run injected scripts. */
+async function withTabDeadline<T>(request: Promise<T>): Promise<T | "timeout"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), PING_TIMEOUT_MS);
+  });
   try {
-    const request = chrome.tabs
-      .sendMessage(tabId, message, documentId ? { documentId } : { frameId: 0 })
-      .then(mapResponse)
-      .catch(() => mapResponse(undefined));
-    return await Promise.race([request, timeoutPromise]);
+    return await Promise.race([request, deadline]);
   } finally {
-    if (timerId !== undefined) clearTimeout(timerId);
+    clearTimeout(timer);
   }
 }
 
+function requestTab<T>(
+  tabId: number,
+  message: WorkerToContentMessage,
+  mapResponse: (response: unknown) => T,
+  documentId?: string,
+) {
+  return withTabDeadline(chrome.tabs
+    .sendMessage(tabId, message, documentId ? { documentId } : { frameId: 0 })
+    .then(mapResponse, () => mapResponse(undefined)));
+}
+
 async function pingContentScript(tabId: number, ping: WorkerToContentMessage): Promise<PingAttempt> {
-  return sendToTabWithTimeout<PingAttempt>(tabId, ping, "timeout", (response) => {
+  return requestTab<PingAttempt>(tabId, ping, (response) => {
     const result = validateMessageForRun(response, ping.run_id);
     return result.ok && result.message.type === "PONG" ? "pong" : "missing";
   });
@@ -281,14 +291,14 @@ async function observeTab(
   runId: RunId,
   snapshotId: string,
   documentId?: string,
-): Promise<PageState | null> {
+): Promise<PageState | null | "timeout"> {
   const message: WorkerToContentMessage = {
     type: "OBSERVE",
     run_id: runId,
     snapshot_id: snapshotId,
     sticky_sensitive_ids: [],
   };
-  return sendToTabWithTimeout<PageState | null>(tabId, message, null, (response) => {
+  return requestTab<PageState | null>(tabId, message, (response) => {
     const validated = validateMessageForRun(response, runId);
     if (!validated.ok || validated.message.type !== "PAGE_STATE" ||
         validated.message.page_state.snapshot_id !== snapshotId) return null;
@@ -304,7 +314,7 @@ async function checkActionSafety(tabId: number, runId: RunId, action: Action) {
     snapshot_id: action.snapshot_id,
     action: { action: action.action, element_id: action.element_id, press_enter: action.press_enter },
   };
-  return sendToTabWithTimeout<Result | null>(tabId, message, null, (response) => {
+  return requestTab<Result | null>(tabId, message, (response) => {
     const result = validateMessageForRun(response, runId);
     if (!result.ok || result.message.type !== "ACTION_SAFETY_RESULT" ||
         result.message.snapshot_id !== action.snapshot_id ||
@@ -324,15 +334,21 @@ async function verifyConfirmEffect(tabId: number, binding: ConfirmBinding): Prom
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     return tab && { ...tab, active: tab.active && focusedId === tabId };
   };
-  const outcome = await verifyFocusedConfirm(binding, current, readTab, () => sendToTabWithTimeout(
-    tabId,
-    { type: "CHECK_CONFIRM_TARGET", run_id: binding.run_id, binding },
-    false,
-    (response) => {
-      const result = validateMessageForRun(response, binding.run_id);
-      return result.ok && result.message.type === "CONFIRM_TARGET_RESULT" && result.message.valid;
-    },
-  ));
+  const outcome = await verifyFocusedConfirm(binding, current, readTab, async () => {
+    const reply = await requestTab<boolean>(
+      tabId,
+      { type: "CHECK_CONFIRM_TARGET", run_id: binding.run_id, binding },
+      (response) => {
+        const result = validateMessageForRun(response, binding.run_id);
+        return result.ok && result.message.type === "CONFIRM_TARGET_RESULT" && result.message.valid;
+      },
+    );
+    if (reply === "timeout") {
+      await dispatch({ type: "CONTENT_SILENT", run_id: binding.run_id });
+      return false;
+    }
+    return reply;
+  });
   if (!current() || outcome === "cancelled") return;
   if (outcome === "tab_closed") {
     await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
@@ -356,6 +372,7 @@ async function verifyConfirmEffect(tabId: number, binding: ConfirmBinding): Prom
 
 type NavigationResult =
   | { kind: "ready"; tab: chrome.tabs.Tab }
+  | { kind: "silent" }
   | { kind: "closed" }
   | { kind: "timeout" }
   | { kind: "cancelled" };
@@ -395,6 +412,12 @@ function waitForTabLoad(
         finish(ready(fresh) ? { kind: "ready", tab: fresh } : { kind: "timeout" });
       }, () => finish({ kind: "closed" }));
     }, NAVIGATION_WAIT_MS);
+    // A beforeunload dialog can block the outgoing tab while navigation is pending.
+    if (!awaitingInitialPopup && !isRestrictedUrl(tab.url)) {
+      void pingContentScript(tabId, { type: "PING", run_id: currentState.run_id }).then((result) => {
+        if (result === "timeout") finish({ kind: "silent" });
+      });
+    }
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
     signal.addEventListener("abort", onAbort, { once: true });
@@ -405,25 +428,15 @@ function waitForTabLoad(
   });
 }
 
-type TabDocument = { id: string; url: string };
-
-/** Chrome's identity distinguishes even same-URL full reloads. Read no page fields. */
-async function identifyDocument(tabId: number): Promise<TabDocument | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), PING_TIMEOUT_MS); });
-  try {
-    const identify = chrome.scripting.executeScript({
-      target: { tabId, frameIds: [0] },
-      injectImmediately: true,
-      func: () => document.URL,
-    }).then(([result]) => {
-      if (!result?.documentId || typeof result.result !== "string") return null;
-      return { id: result.documentId, url: result.result };
-    }).catch(() => null);
-    return await Promise.race([identify, timeout]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
+/** Bind the observation to a document, including same-URL reloads. */
+function identifyDocument(tabId: number) {
+  return withTabDeadline(chrome.scripting.executeScript({
+    target: { tabId, frameIds: [0] },
+    injectImmediately: true,
+    func: () => ({ url: document.URL, scrollX: window.scrollX, scrollY: window.scrollY }),
+  }).then(([frame]) => frame?.documentId && frame.result
+    ? { id: frame.documentId, ...frame.result }
+    : null).catch(() => null));
 }
 
 function matchesActiveGuide(tabId: number | undefined, runId: RunId, snapshotId?: string): boolean {
@@ -532,6 +545,10 @@ async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): 
       await dispatch({ type: "TAB_CLOSED", tab_id: tabId });
       return;
     }
+    if (navigation.kind === "silent") {
+      await dispatch({ type: "CONTENT_SILENT", run_id: runId });
+      return;
+    }
     if (navigation.kind === "timeout") {
       await failRun(runId, "timeout", null, "Page navigation has not finished. Wait for the page to open, then restart the task.");
       return;
@@ -551,6 +568,10 @@ async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): 
       return;
     }
     if (!await stepTabIsFocused(runId, tabId) || !current()) return;
+    if (pingResult === "timeout") {
+      await dispatch({ type: "CONTENT_SILENT", run_id: runId });
+      return;
+    }
     if (pingResult !== "connected") {
       await failRun(
         runId,
@@ -608,6 +629,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   const snapshotId = `s-${runId}-${currentState.step + 1}`;
   const requestId = crypto.randomUUID();
   let pageState: PageState | null = null;
+  let pageHash = "";
   let pageWindowId: number | null = null;
   let staleDocument = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -630,6 +652,10 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       return;
     }
     if (!await stepTabIsFocused(runId, tabId)) return;
+    if (navigation.kind === "silent") {
+      await dispatch({ type: "CONTENT_SILENT", run_id: runId });
+      return;
+    }
     if (navigation.kind === "timeout") {
       await failRun(runId, "timeout", null, "The new page has not finished navigating. Wait for it to open, then restart the task.");
       return;
@@ -648,10 +674,18 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     if (attempt > 0) {
       const result = await pingTab(tab, runId);
       if (isRunStale(runId)) return;
+      if (result === "timeout") {
+        await dispatch({ type: "CONTENT_SILENT", run_id: runId });
+        return;
+      }
       if (result !== "connected") break;
     }
     const originalDocument = await identifyDocument(tabId);
     if (isRunStale(runId)) return;
+    if (originalDocument === "timeout") {
+      await dispatch({ type: "CONTENT_SILENT", run_id: runId });
+      return;
+    }
     if (!await stepTabIsFocused(runId, tabId)) return;
     const beforeRead = await chrome.tabs.get(tabId).catch(() => null);
     if (isRunStale(runId)) return;
@@ -671,6 +705,10 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     }
     const observed = await observeTab(tabId, runId, snapshotId, originalDocument.id);
     if (isRunStale(runId)) return;
+    if (observed === "timeout") {
+      await dispatch({ type: "CONTENT_SILENT", run_id: runId });
+      return;
+    }
     if (!observed) continue;
 
     await dispatch({ type: "SET_REQUEST_ID", run_id: runId, request_id: requestId });
@@ -680,6 +718,10 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     // Never accept a reply from a previous document, even at the same URL.
     const liveDocument = await identifyDocument(tabId);
     if (isRunStale(runId)) return;
+    if (liveDocument === "timeout") {
+      await dispatch({ type: "CONTENT_SILENT", run_id: runId });
+      return;
+    }
     if (!await stepTabIsFocused(runId, tabId)) return;
     const beforePost = await chrome.tabs.get(tabId).catch(() => null);
     if (isRunStale(runId)) return;
@@ -700,6 +742,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       continue;
     }
     pageState = observed;
+    pageHash = hashPageState(observed, liveDocument.scrollX, liveDocument.scrollY);
     pageWindowId = beforePost.windowId;
     break;
   }
@@ -711,6 +754,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     return;
   }
 
+  const payload = buildStepPayload(currentState.pending_result, pageHash);
   abortInFlightFetch();
   const controller = new AbortController();
   activeFetchAbort = controller;
@@ -719,7 +763,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   try {
     outcome = await fetchStepWithRetry({
       url: `${BACKEND_URL}/tasks/${encodeURIComponent(taskId)}/step`,
-      body: { mode, previous: null, user_reply: null, page: pageState },
+      body: { mode, previous: payload.previous, user_reply: payload.user_reply, page: pageState },
       requestId,
       expectedRunId: runId,
       getRunId: () => currentState.run_id,
@@ -731,6 +775,11 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   }
 
   if (outcome.kind === "aborted" || isRunStale(runId)) return;
+  // The API accepted this reply, even if the following focus or safety check fails.
+  if (outcome.kind === "ok" && currentState.pending_result) {
+    await dispatch({ type: "RESULT_SENT", run_id: runId });
+    if (isRunStale(runId)) return;
+  }
   if (!await stepTabIsFocused(runId, tabId)) return;
 
   if (outcome.kind === "rate_limited") {
@@ -798,6 +847,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       step,
       message: action.message ?? action.reason ?? "Input needed.",
       log_entry: logEntry,
+      page_hash: pageHash,
     });
     return;
   }
@@ -807,6 +857,10 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   const safety = check ? await checkActionSafety(tabId, runId, action) : null;
   if (isRunStale(runId)) return;
   if (!await stepTabIsFocused(runId, tabId)) return;
+  if (safety === "timeout") {
+    await dispatch({ type: "CONTENT_SILENT", run_id: runId });
+    return;
+  }
   const needsWarning = check && safety?.status !== "clear";
   if (needsWarning && mode === "do") {
     if (isRunStale(runId)) return;
@@ -826,6 +880,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
           : "Confirm this action? It may submit or pay."
         : "Could not verify the exact target for confirmation. Complete the step manually if appropriate.",
       log_entry: logEntry,
+      page_hash: pageHash,
     });
     return;
   }
@@ -841,6 +896,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     amber_warning: needsWarning,
     message: needsWarning ? AMBER_WARNING : action.reason || null,
     log_entry: logEntry,
+    page_hash: pageHash,
   });
 }
 
@@ -865,7 +921,7 @@ async function handleShowGuideEffect(
     action,
     amber_warning: amberWarning,
   };
-  const occluded = await sendToTabWithTimeout<boolean>(tabId, guideMessage, false, (response) => {
+  const reply = await requestTab<boolean>(tabId, guideMessage, (response) => {
     const validated = validateMessageForRun(response, runId);
     return (
       validated.ok &&
@@ -874,7 +930,13 @@ async function handleShowGuideEffect(
       validated.message.snapshot_id === action.snapshot_id
     );
   });
-  if (occluded && currentState.run_id === runId && currentState.status === "waiting_user") {
+  if (reply === "timeout") {
+    if (currentState.run_id === runId) {
+      await dispatch({ type: "CONTENT_SILENT", run_id: runId });
+    }
+    return;
+  }
+  if (reply && currentState.run_id === runId && currentState.status === "waiting_user") {
     await dispatch({ type: "GUIDE_OCCLUDED", run_id: runId });
   }
 }
@@ -899,10 +961,19 @@ async function handleReinjectAndReadEffect(runId: number, tabId: number): Promis
   const initialFocus = await readFocusedTabId();
   if (!current() || initialFocus !== tabId || !readyToRead(tab)) return;
   const pingResult = await pingTab(tab, runId);
+  if (pingResult === "timeout") {
+    if (current()) void dispatch({ type: "CONTENT_SILENT", run_id: runId });
+    return;
+  }
   if (pingResult !== "connected" || !current()) return;
 
   const page = await identifyDocument(tabId);
-  if (!page || !current()) return;
+  if (!current()) return;
+  if (page === "timeout") {
+    void dispatch({ type: "CONTENT_SILENT", run_id: runId });
+    return;
+  }
+  if (!page) return;
   const fresh = await chrome.tabs.get(tabId).catch(() => null);
   if (!current()) return;
   if (!fresh) {
@@ -913,13 +984,16 @@ async function handleReinjectAndReadEffect(runId: number, tabId: number): Promis
   if (!current() || liveFocus !== tabId || !readyToRead(fresh) || fresh.url !== page.url) return;
   // The observation refreshes the content script only. Its element IDs must
   // never be rebound to the plan from before the restart, or sent to the model.
-  await observeTab(tabId, runId, `s-${runId}-${currentState.step + 1}`, page.id);
+  const observed = await observeTab(tabId, runId, `s-${runId}-${currentState.step + 1}`, page.id);
+  if (observed === "timeout" && current()) {
+    void dispatch({ type: "CONTENT_SILENT", run_id: runId });
+  }
 }
 
 async function handleTestPing(runId: RunId): Promise<PingResult> {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab) return "unsupported_page";
-  return pingTab(tab, runId);
+  return asPingResult(await pingTab(tab, runId));
 }
 
 let debugObserveSequence = 0;
@@ -930,7 +1004,7 @@ async function handleTestObserve(
   const failed = (result: ObserveDebugResult) => ({ result, count: 0, omitted_count: 0 });
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || tab.id === undefined) return failed("unsupported_page");
-  const pingResult = await pingTab(tab, runId);
+  const pingResult = asPingResult(await pingTab(tab, runId));
   if (pingResult !== "connected") return failed(pingResult);
 
   debugObserveSequence += 1;
@@ -939,17 +1013,16 @@ async function handleTestObserve(
     run_id: runId,
     snapshot_id: `debug-${runId}-${debugObserveSequence}`,
   };
-  const counts = await sendToTabWithTimeout<{ count: number; omitted_count: number } | null>(
+  const counts = await requestTab<{ count: number; omitted_count: number } | null>(
     tab.id,
     message,
-    null,
     (response) => {
       const validated = validateMessageForRun(response, runId);
       if (!validated.ok || validated.message.type !== "TEST_OBSERVE_COUNT") return null;
       return { count: validated.message.count, omitted_count: validated.message.omitted_count };
     },
   );
-  if (!counts) return failed("observe_failed");
+  if (!counts || counts === "timeout") return failed("observe_failed");
   return { result: "connected", count: counts.count, omitted_count: counts.omitted_count };
 }
 
