@@ -562,6 +562,40 @@ body {
   box-shadow: 0 0 0 3px var(--mode-soft);
 }
 
+.profile-editor {
+  border-top: 1px solid var(--ground-line);
+  padding-top: 14px;
+  font-size: 13px;
+}
+
+.profile-editor summary {
+  cursor: pointer;
+}
+
+.profile-editor__note {
+  color: var(--ground-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.profile-editor__fields {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.profile-editor__fields label {
+  display: grid;
+  gap: 5px;
+}
+
+.profile-editor__fields input {
+  min-height: 36px;
+}
+
 /* Quiet temporary Ticket 03 utility */
 
 .utility {

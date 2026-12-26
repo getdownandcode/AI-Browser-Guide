@@ -20,6 +20,8 @@ import {
   validateMessage,
   validateMessageForRun,
 } from "./core/messages";
+import { normalizeProfile, profileKeys, profilePermissions, resolveProfileValue } from "./core/profile";
+import { redactText, redactPage } from "./core/redaction";
 import { isRestrictedUrl } from "./core/restricted-urls";
 import { hashAction, hashPageState, stripUrlQueryAndFragment } from "./core/page-observer";
 import { canReadTabDocument, isInitialBlankDocument, resolveFocusedTabId } from "./core/tab-lifecycle";
@@ -52,6 +54,13 @@ let activeNavigationWait: AbortController | null = null;
 let creatingRunId: RunId | null = null;
 let focusEventSequence = 0;
 // Transient: worker restart always clears the pending confirmation.
+// Keep resolved values out of persisted actions, page tooltips and model traffic.
+let profilePlan: { runId: number; action: Action; value: string; grants: string[]; prompt: string } | null = null;
+
+async function readProfile() {
+  return normalizeProfile((await chrome.storage.local.get("profile")).profile);
+}
+
 let confirmFocus: ConfirmFocusScope | null = null;
 // Only a genuine Guide step accepts page signals; GUIDE also renders Do warnings.
 let activeGuide: { runId: RunId; tabId: number; snapshotId: string } | null = null;
@@ -91,7 +100,8 @@ function toPanelMessage(state: TaskSessionState): StateUpdatedMessage {
     reason: state.reason,
     pause_reason: state.pause_reason,
     amber_warning: state.amber_warning,
-    message: state.message,
+    message: profilePlan?.runId === state.run_id && state.pending_action === profilePlan.action &&
+      state.status === "waiting_user" ? profilePlan.prompt : state.message,
     ui_log: state.ui_log,
     pending_confirm: state.pending_confirm,
     last_error: state.last_error,
@@ -172,6 +182,7 @@ async function dispatch(event: TaskEvent): Promise<StateUpdatedMessage> {
     void refreshBrowserFocus();
   }
   currentState = nextState;
+  if (profilePlan && profilePlan.runId !== nextState.run_id) profilePlan = null;
   if (confirmFocus && (nextState.run_id !== confirmFocus.binding.run_id ||
       (nextState.status === "waiting_user" && !nextState.pending_confirm))) confirmFocus = null;
 
@@ -310,10 +321,10 @@ async function observeTab(
   }, documentId);
 }
 
-async function checkActionSafety(tabId: number, runId: RunId, action: Action) {
+async function checkActionSafety(tabId: number, runId: RunId, action: Action, profileCheck: boolean) {
   type Result = Extract<ContentToWorkerMessage, { type: "ACTION_SAFETY_RESULT" }>;
   const message: WorkerToContentMessage = {
-    type: "CHECK_ACTION_SAFETY",
+    type: profileCheck ? "CHECK_PROFILE_TARGET" : "CHECK_ACTION_SAFETY",
     run_id: runId,
     snapshot_id: action.snapshot_id,
     action: { action: action.action, element_id: action.element_id, press_enter: action.press_enter },
@@ -593,10 +604,12 @@ async function handleCreateTaskEffect(runId: number, goal: string, mode: Mode): 
     activeFetchAbort = controller;
     let taskId: string;
     try {
+      const profile = await readProfile();
+      if (!current()) return;
       const resp = await fetch(`${BACKEND_URL}/tasks`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ goal, mode, profile_keys: [] }),
+        body: JSON.stringify({ goal: redactText(goal, profile).slice(0, 500), mode, profile_keys: profileKeys(profile) }),
         signal: controller.signal,
       });
       if (!resp.ok) {
@@ -630,6 +643,12 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   const taskId = currentState.task_id;
   if (tabId === null || taskId === null || isRunStale(runId)) return;
 
+  const profile = await readProfile().catch(() => null);
+  if (isRunStale(runId)) return;
+  if (!profile) {
+    await failRun(runId, "backend_error", "backend_error", "Cannot load the local profile for redaction.");
+    return;
+  }
   const snapshotId = `s-${runId}-${currentState.step + 1}`;
   const requestId = crypto.randomUUID();
   let pageState: PageState | null = null;
@@ -764,6 +783,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   }
 
   const payload = buildStepPayload(currentState.pending_result, pageHash);
+  const replyText = payload.user_reply ? redactText(payload.user_reply, profile).slice(0, 500) : null;
   abortInFlightFetch();
   const controller = new AbortController();
   activeFetchAbort = controller;
@@ -772,7 +792,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   try {
     outcome = await fetchStepWithRetry({
       url: `${BACKEND_URL}/tasks/${encodeURIComponent(taskId)}/step`,
-      body: { mode, previous: payload.previous, user_reply: payload.user_reply, page: pageState },
+      body: { mode, previous: payload.previous, user_reply: replyText, page: redactPage(pageState, profile) },
       requestId,
       expectedRunId: runId,
       getRunId: () => currentState.run_id,
@@ -869,16 +889,33 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
 
   const target = pageState.elements.find((element) => element.id === action.element_id);
   const manual = target?.sensitive != null || target?.input_type === "file";
-  const check = !manual && action.element_id != null && (action.action === "click" ||
+  const substitution = !manual && (action.action === "type" || action.action === "select") && action.value
+    ? resolveProfileValue(action.value, profile) : { value: "", keys: [] };
+  if (!substitution || substitution.value.length > 500) {
+    await dispatch({
+      type: "ASK_USER", run_id: runId, step, log_entry: logEntry, page_hash: pageHash,
+      message: "A profile value is missing or too long. Update Profile or complete this field, then press Continue.",
+    });
+    return;
+  }
+  const permissions = profilePermissions(pageState.url, substitution.keys);
+  const firstUse = mode === "do" && permissions.some((key) => !currentState.approved_profile_origins.includes(key));
+  const check = !manual && action.element_id != null && (firstUse || action.action === "click" ||
     (action.action === "type" && action.press_enter === true));
-  const safety = check ? await checkActionSafety(tabId, runId, action) : null;
+  const safety = check ? await checkActionSafety(tabId, runId, action, firstUse) : null;
   if (isRunStale(runId)) return;
   if (!await stepTabIsFocused(runId, tabId)) return;
   if (safety === "timeout") {
     await dispatch({ type: "CONTENT_SILENT", run_id: runId });
     return;
   }
-  const needsWarning = check && safety?.status !== "clear";
+  const needsWarning = firstUse || (check && safety?.status !== "clear");
+  if (permissions.length && !(captcha && needsWarning)) {
+    const field = target?.label || target?.role || "unnamed field";
+    const prompt = mode === "guide" ? withBanner(`Enter “${substitution.value}” in ${field}.${needsWarning ? " " + AMBER_WARNING : ""}`)
+      : `Allow ${new URL(pageState.url).origin} to receive “${substitution.value}” in ${field}?${action.press_enter ? " This may submit the form." : ""}`;
+    profilePlan = { runId, action, value: substitution.value, grants: firstUse ? permissions : [], prompt };
+  }
   if (manual || (needsWarning && (captcha || mode === "do"))) {
     if (isRunStale(runId)) return;
     const binding = !captcha && pageWindowId !== null ? safety?.binding ?? null : null;
@@ -895,6 +932,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     } else {
       message = "Could not verify the exact target for confirmation. Complete the step manually if appropriate.";
     }
+    if (!binding) profilePlan = null;
     confirmFocus = binding && pageWindowId !== null
       ? { binding, tabId, windowId: pageWindowId, lost: false }
       : null;
@@ -938,8 +976,13 @@ async function executeAction({ run_id: runId, action, binding }: Extract<TaskEff
     await dispatch({ type: "ACT_FINISHED", run_id: runId, success: false, error: "stale_snapshot", state_changed: false });
     return;
   }
+  const plan = profilePlan?.runId === runId && profilePlan.action === action ? profilePlan : null;
+  if (plan?.grants.length && !binding) {
+    await dispatch({ type: "ACT_FINISHED", run_id: runId, success: false, error: "blocked_by_safety", state_changed: false });
+    return;
+  }
   const reply = await requestTab(tabId, {
-    type: "ACT", run_id: runId, snapshot_id: action.snapshot_id, action, resolved_value: action.value ?? null,
+    type: "ACT", run_id: runId, snapshot_id: action.snapshot_id, action, resolved_value: plan?.value ?? action.value ?? null,
   }, (raw) => {
     const result = validateMessageForRun(raw, runId);
     return result.ok && result.message.type === "ACTION_RESULT" ? result.message : null;
@@ -952,7 +995,7 @@ async function executeAction({ run_id: runId, action, binding }: Extract<TaskEff
   }
   await dispatch({
     type: "ACT_FINISHED", run_id: runId, success: reply.success,
-    error: reply.error, state_changed: reply.state_changed,
+    error: reply.error, state_changed: reply.state_changed, grants: plan?.grants,
   });
 }
 

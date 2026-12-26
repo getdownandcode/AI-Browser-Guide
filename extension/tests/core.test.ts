@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { PROFILE_KEYS, normalizeProfile, profileKeys, profilePermissions, resolveProfileValue } from "../src/core/profile.ts";
 import { isRestrictedUrl } from "../src/core/restricted-urls.ts";
 import { canReadTabDocument, resolveFocusedTabId } from "../src/core/tab-lifecycle.ts";
 import {
@@ -2762,4 +2763,185 @@ test("ACT_FINISHED fails with previous.error on third consecutive failure and ig
         effect.previous?.state_changed === false,
     ),
   );
+});
+
+test("profile normalization keeps exactly the twelve supported populated strings", () => {
+  assert.equal(PROFILE_KEYS.length, 12);
+  const input = Object.fromEntries(PROFILE_KEYS.map((key) => [key, ` ${key} `]));
+  const normalized = normalizeProfile({ ...input, resume: "private.pdf", password: "secret" });
+  assert.deepEqual(profileKeys(normalized), [...PROFILE_KEYS]);
+  assert.deepEqual(normalized, Object.fromEntries(PROFILE_KEYS.map((key) => [key, key])));
+  assert.deepEqual(normalizeProfile(null), {});
+  assert.deepEqual(normalizeProfile([]), {});
+  assert.deepEqual(normalizeProfile({ email: " ", phone: 123, city: " Mysuru " }), { city: "Mysuru" });
+  assert.deepEqual(profileKeys({ email: " ", phone: "", city: "Mysuru" }), ["city"]);
+  assert.deepEqual(normalizeProfile(Object.create({ email: "inherited@example.test" })), {});
+});
+
+test("profile substitution resolves multiple keys locally without recursive interpolation", () => {
+  assert.deepEqual(resolveProfileValue("{{profile.first_name}} {{profile.last_name}}: {{profile.first_name}}", {
+    first_name: "Ada", last_name: "Example",
+  }), { value: "Ada Example: Ada", keys: ["first_name", "last_name"] });
+  assert.deepEqual(resolveProfileValue("A literal value", {}), { value: "A literal value", keys: [] });
+  assert.deepEqual(resolveProfileValue("{{profile.city}}", { city: "{{profile.email}}" }), {
+    value: "{{profile.email}}", keys: ["city"],
+  });
+  assert.deepEqual(resolveProfileValue("{{profile.email}}", { email: "$&$1" }), {
+    value: "$&$1", keys: ["email"],
+  });
+});
+
+test("profile substitution rejects missing, blank and unknown keys atomically", () => {
+  assert.equal(resolveProfileValue("{{profile.email}}", {}), null);
+  assert.equal(resolveProfileValue("{{profile.email}}", { email: "  " }), null);
+  assert.equal(resolveProfileValue("{{profile.resume}}", {}), null);
+  assert.equal(resolveProfileValue("{{profile.toString}}", {}), null);
+  assert.equal(resolveProfileValue("{{profile.city}} {{profile.email}}", { city: "Mysuru" }), null);
+});
+// Ticket 22: outbound redaction uses fake profile data only.
+import { redactPage, redactText } from "../src/core/redaction.ts";
+import type { PageState } from "../src/core/messages.ts";
+
+const redactionProfile = {
+  full_name: "Avery Example", first_name: "May", email: "avery@example.test",
+  phone: "+91 98765 43210", linkedin: "https://linkedin.com/in/avery-example",
+  github: "https://github.com/avery-example", city: "Pune", graduation_year: "2026", cgpa: "9.1",
+};
+
+test("outbound free text redacts identifiers case-insensitively while keeping coincidental short fields", () => {
+  assert.equal(redactText(
+    "AVERY EXAMPLE <AVERY@EXAMPLE.TEST> https://linkedin.com/in/avery-example https://github.com/avery-example, May 2026 Pune 9.1",
+    redactionProfile,
+  ), "{{profile.full_name}} <{{profile.email}}> {{profile.linkedin}} {{profile.github}}, May 2026 Pune 9.1");
+  assert.equal(redactText("Avery Examples xavery@example.testy", redactionProfile), "Avery Examples xavery@example.testy");
+  assert.equal(redactText("Avery Exampleé éAvery Example _Avery Example", redactionProfile), "Avery Exampleé éAvery Example _Avery Example");
+  assert.equal(redactText("May 2026", { full_name: "May", first_name: "May", graduation_year: "2026" }), "May 2026");
+});
+
+test("outbound phone redaction accepts last ten digits, India prefix and separators without partial long-number matches", () => {
+  for (const phone of ["9876543210", "+919876543210", "+91 98765 43210", "987-654-3210", "+91 (987) 654.3210"]) {
+    assert.equal(redactText(`Call ${phone}.`, redactionProfile), "Call {{profile.phone}}.");
+  }
+  for (const phone of ["19876543210", "98765432101", "x9876543210", "9876543210x"]) {
+    assert.equal(redactText(phone, redactionProfile), phone);
+  }
+  assert.equal(redactText("987 654 3210", { phone: "9876543210" }), "{{profile.phone}}");
+});
+
+test("redaction preserves existing placeholders, literal regex characters and replacement output", () => {
+  const profile = { email: "profile", full_name: "full_name", github: "https://example.test/a+b?x=1" };
+  const text = "{{profile.email}} {{profile.full_name}} profile full_name https://example.test/a+b?x=1";
+  const result = "{{profile.email}} {{profile.full_name}} {{profile.email}} {{profile.full_name}} {{profile.github}}";
+  assert.equal(redactText(text, profile), result);
+  assert.equal(redactText(result, profile), result);
+  assert.equal(redactText("anything", { email: "", phone: "123", full_name: "   " }), "anything");
+});
+
+test("page redaction copies nested page content and masks only whole short element values", () => {
+  const element = {
+    id: 1, tag: "input", role: "textbox", input_type: "text", label: "Avery Example email",
+    value: "May", filled: true, checked: null, expanded: null, disabled: false, required: false,
+    options: ["avery@example.test", "May 2026"], options_truncated: false,
+    in_viewport: true, sensitive: null, error: null,
+  };
+  const page: PageState = {
+    snapshot_id: "snapshot-1", url: "https://example.test/avery@example.test", title: "Avery Example",
+    headings: ["Avery Example"], alerts: ["avery@example.test required"], text: "May 2026 Pune",
+    omitted_count: 0, has_captcha: false, has_payment_frame: false, iframe_count: 0,
+    elements: [element, { ...element, id: 2, value: "May 2026", options: null },
+      { ...element, id: 3, value: "2026" }, { ...element, id: 4, value: null },
+      { ...element, id: 5, value: "ab" }],
+  };
+  const before = structuredClone(page);
+  const redacted = redactPage(page, { ...redactionProfile, first_name: "May", other: "ab" });
+  assert.deepEqual(page, before);
+  assert.notEqual(redacted, page);
+  assert.notEqual(redacted.elements[0], page.elements[0]);
+  assert.notEqual(redacted.elements[0].options, page.elements[0].options);
+  assert.equal(redacted.title, "{{profile.full_name}}");
+  assert.deepEqual(redacted.headings, ["{{profile.full_name}}"]);
+  assert.deepEqual(redacted.alerts, ["{{profile.email}} required"]);
+  assert.equal(redacted.url, "https://example.test/{{profile.email}}");
+  assert.equal(redacted.elements[0].label, "{{profile.full_name}} email");
+  assert.deepEqual(redacted.elements[0].options, ["{{profile.email}}", "May 2026"]);
+  assert.deepEqual(redacted.elements.map((entry) => entry.value), ["{{profile.first_name}}", "May 2026", "{{profile.graduation_year}}", null, "ab"]);
+  assert.equal(redacted.text, "May 2026 Pune");
+  assert.equal(redacted.snapshot_id, page.snapshot_id);
+});
+
+test("file uploads expose only attachment presence for visible and hidden inputs", () => {
+  for (const hidden of [false, true]) {
+    const doc = createFakeDocument();
+    const body = append(doc, makeElement(doc, "body"));
+    const input = append(body, makeElement(doc, "input", {
+      type: "file",
+      attrs: { id: "resume", "aria-label": "Resume upload" },
+      display: hidden ? "none" : "block",
+      rect: hidden ? ZERO_RECT : TEST_RECT,
+    }));
+    const label = append(body, makeElement(doc, "label", {
+      attrs: { for: "resume" }, text: "Choose resume",
+    }));
+    Object.defineProperty(input, "value", {
+      get() { throw new Error("file paths must never be read"); },
+      set() { throw new Error("file inputs must never be assigned"); },
+    });
+    for (const count of [0, 1, 2]) {
+      input.files = new Proxy({ length: count }, {
+        get(target, key) {
+          assert.equal(key, "length", "never inspect file entries, names, paths, or bytes");
+          return target.length;
+        },
+      });
+      const result = observe(doc, { snapshotId: `file-${hidden}-${count}` });
+      const item = result.pageState.elements.find((element) => element.input_type === "file");
+      assert.ok(item);
+      assert.equal(item.filled, count > 0);
+      assert.equal(item.value, null);
+      if (hidden) assert.equal(result.triggerMap.get(item.id)?.deref(), label);
+    }
+    input.files = null;
+    assert.equal(observe(doc).pageState.elements.find((element) => element.input_type === "file")?.filled, false);
+  }
+});
+
+test("sensitive file inputs keep attachment state unread", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  const input = append(body, makeElement(doc, "input", {
+    type: "file", attrs: { "aria-label": "CAPTCHA file" },
+  }));
+  Object.defineProperty(input, "files", {
+    get() { throw new Error("sensitive fields must remain unread"); },
+  });
+  const result = observe(doc).pageState.elements[0];
+  assert.equal(result.sensitive, "captcha");
+  assert.equal(result.value, null);
+  assert.equal(result.filled, false);
+});
+
+test("profile checks strip values and grants are scoped to exact origin and key", () => {
+  for (const action of ["type", "select"]) {
+    const check = validateMessage({
+      type: "CHECK_PROFILE_TARGET", run_id: 1, snapshot_id: "s1",
+      action: { action, element_id: 2, value: "private" },
+    });
+    assert.ok(check.ok && check.message.type === "CHECK_PROFILE_TARGET");
+    assert.equal("value" in check.message.action, false);
+  }
+  const [grant] = profilePermissions("https://example.test/one", ["email"]);
+  assert.deepEqual(profilePermissions("https://example.test/two", ["email"]), [grant]);
+  for (const url of ["http://example.test", "https://sub.example.test", "https://example.test:8443"]) {
+    assert.notEqual(profilePermissions(url, ["email"])[0], grant);
+  }
+  assert.notEqual(profilePermissions("https://example.test", ["city"])[0], grant);
+  const active = { ...INITIAL_TASK_SESSION, status: "running" as const, run_id: 1, step: 1,
+    pending_action: { action: "type" as const, snapshot_id: "s1", element_id: 2 } };
+  const outcome = { type: "ACT_FINISHED" as const, run_id: 1, success: true, error: null,
+    state_changed: true, grants: [grant] };
+  const granted = reduceTask(active, outcome).nextState;
+  assert.deepEqual(granted.approved_profile_origins, [grant]);
+  assert.deepEqual(reduceTask(active, { ...outcome, success: false }).nextState.approved_profile_origins, []);
+  assert.deepEqual(reduceTask(granted, { type: "START", goal: "Next", tab_id: 3, mode: "do" })
+    .nextState.approved_profile_origins, [grant]);
 });

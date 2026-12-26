@@ -113,7 +113,7 @@ export type TaskEvent =
     }
   | { type: "MODEL_STEP"; run_id: number; step: number; action_key: string; page_hash: string }
   | { type: "DO_STEP"; run_id: number; step: number; action: Action; log_entry: string; message: string | null }
-  | { type: "ACT_FINISHED"; run_id: number; success: boolean; error: ErrorCode | null; state_changed: boolean }
+  | { type: "ACT_FINISHED"; run_id: number; grants?: string[]; success: boolean; error: ErrorCode | null; state_changed: boolean }
   | { type: "GUIDE_OCCLUDED"; run_id: number }
   | {
       type: "ASK_USER";
@@ -322,6 +322,7 @@ function transition(state: TaskSessionState, event: TaskEvent): ReduceResult {
       const nextRunId = state.run_id + 1;
       const nextState: TaskSessionState = {
         ...INITIAL_TASK_SESSION,
+        approved_profile_origins: state.approved_profile_origins,
         task_id: null,
         tab_id: event.tab_id,
         goal: event.goal,
@@ -666,6 +667,9 @@ function transition(state: TaskSessionState, event: TaskEvent): ReduceResult {
       return {
         nextState: {
           ...state, run_id: runId, pending_action: null, pending_result: pending,
+          approved_profile_origins: event.success && event.grants
+            ? [...new Set([...state.approved_profile_origins, ...event.grants])]
+            : state.approved_profile_origins,
           status: blocked ? "waiting_user" : "running", reason: blocked ? "safety" : null,
           request_id: null, last_error: event.error, amber_warning: blocked,
           message: blocked ? "The page changed. Check this step yourself, then press Continue." : "Reading page…",

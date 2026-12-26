@@ -806,7 +806,10 @@ function buildPageElement(
   const optionsInfo = readOptions(element, tag, sensitive);
   const value = readValue(element, tag, inputType, sensitive, isSensitiveControl);
   const checked = readChecked(element, tag, inputType, role);
-  const filled = readFilled(element, tag, role, value, checked);
+  // A file picker exposes attachment presence only, never a filename or fake path.
+  const filled = !sensitive && tag === "input" && inputType === "file"
+    ? ((element as HTMLInputElement).files?.length ?? 0) > 0
+    : readFilled(element, tag, role, value, checked);
   return {
     id,
     tag,

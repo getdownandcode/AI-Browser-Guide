@@ -159,6 +159,7 @@ export type WorkerToContentMessage =
   | (RunEnvelope & { type: "GUIDE"; snapshot_id: string; action: Action; amber_warning: boolean })
   | (RunEnvelope & { type: "ACT"; snapshot_id: string; action: Action; resolved_value: string | null })
   | (RunEnvelope & { type: "CLEAR_CURSOR" })
+  | (RunEnvelope & { type: "CHECK_PROFILE_TARGET"; snapshot_id: string; action: SafetyAction })
   | (RunEnvelope & { type: "CHECK_ACTION_SAFETY"; snapshot_id: string; action: SafetyAction })
   | (RunEnvelope & { type: "CHECK_CONFIRM_TARGET"; binding: ConfirmBinding })
   // TEMPORARY (Ticket 04): debug observe that also highlights listed elements.
@@ -450,16 +451,19 @@ export function validateMessage(value: unknown): MessageValidation {
         return invalid("CHECK_CONFIRM_TARGET requires a confirm binding for this run");
       }
       return valid({ type: "CHECK_CONFIRM_TARGET", run_id, binding: value.binding });
+    case "CHECK_PROFILE_TARGET":
     case "CHECK_ACTION_SAFETY": {
       const action = value.action;
-      if (typeof value.snapshot_id !== "string" || !isRecord(action) ||
-          !(action.action === "click" || (action.action === "type" && action.press_enter === true)) ||
+      if (typeof value.snapshot_id !== "string" || !isRecord(action) || !isOneOf(action.action, ACTION_TYPES) ||
+          !(value.type === "CHECK_PROFILE_TARGET"
+            ? action.action === "type" || (action.action === "select" && !action.press_enter)
+            : action.action === "click" || (action.action === "type" && action.press_enter === true)) ||
           !isNonNegativeInteger(action.element_id) || action.element_id === 0 ||
           (action.press_enter !== undefined && typeof action.press_enter !== "boolean")) {
-        return invalid("CHECK_ACTION_SAFETY requires a snapshot and target action");
+        return invalid(`${value.type} requires a snapshot and target action`);
       }
       return valid({
-        type: "CHECK_ACTION_SAFETY", run_id, snapshot_id: value.snapshot_id,
+        type: value.type, run_id, snapshot_id: value.snapshot_id,
         action: { action: action.action, element_id: action.element_id, press_enter: action.press_enter },
       });
     }
