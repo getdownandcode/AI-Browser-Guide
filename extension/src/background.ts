@@ -139,6 +139,7 @@ async function sendEndTask(
   taskId: string,
   status: "done" | "failed" | "stopped",
   failureReason: string | null,
+  previous: ReturnType<typeof buildStepPayload>["previous"] = null,
 ): Promise<void> {
   await fetch(`${BACKEND_URL}/tasks/${encodeURIComponent(taskId)}/end`, {
     method: "POST",
@@ -146,7 +147,7 @@ async function sendEndTask(
     body: JSON.stringify({
       status,
       failure_reason: failureReason,
-      previous: null,
+      previous,
     }),
   }).catch((error) => console.warn("Failed to call /end:", error));
 }
@@ -213,7 +214,7 @@ async function runEffect(effect: TaskEffect, transitionRunId: RunId): Promise<vo
       await verifyConfirmEffect(effect.tab_id, effect.binding);
       return;
     case "END_TASK":
-      void sendEndTask(effect.task_id, effect.status, effect.failure_reason);
+      void sendEndTask(effect.task_id, effect.status, effect.failure_reason, effect.previous);
       return;
   }
 }
@@ -754,6 +755,11 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     return;
   }
 
+  if (pageState.has_payment_frame) {
+    await dispatch({ type: "PAYMENT_FRAME", run_id: runId });
+    return;
+  }
+
   const payload = buildStepPayload(currentState.pending_result, pageHash);
   abortInFlightFetch();
   const controller = new AbortController();
@@ -819,6 +825,10 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   }
 
   const logEntry = formatStepEntry(step, action, pageState);
+  const captcha = pageState.has_captcha;
+  const withBanner = (text: string) => captcha
+    ? ["CAPTCHA detected. Complete it yourself before submitting.", text].filter(Boolean).join(" ")
+    : text;
   if (action.action === "done") {
     await dispatch({
       type: "COMPLETE",
@@ -845,14 +855,16 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       type: "ASK_USER",
       run_id: runId,
       step,
-      message: action.message ?? action.reason ?? "Input needed.",
+      message: withBanner(action.message ?? action.reason ?? "Input needed."),
       log_entry: logEntry,
       page_hash: pageHash,
     });
     return;
   }
 
-  const check = action.element_id != null && (action.action === "click" ||
+  const target = pageState.elements.find((element) => element.id === action.element_id);
+  const manual = target?.sensitive != null || target?.input_type === "file";
+  const check = !manual && action.element_id != null && (action.action === "click" ||
     (action.action === "type" && action.press_enter === true));
   const safety = check ? await checkActionSafety(tabId, runId, action) : null;
   if (isRunStale(runId)) return;
@@ -862,9 +874,22 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     return;
   }
   const needsWarning = check && safety?.status !== "clear";
-  if (needsWarning && mode === "do") {
+  if (manual || (needsWarning && (captcha || mode === "do"))) {
     if (isRunStale(runId)) return;
-    const binding = pageWindowId !== null ? safety?.binding ?? null : null;
+    const binding = !captcha && pageWindowId !== null ? safety?.binding ?? null : null;
+    let message: string;
+    if (manual) {
+      message = withBanner(target?.input_type === "file"
+        ? "Choose the file yourself, then press Continue."
+        : "Complete this private step yourself, then press Continue.");
+    } else if (captcha) {
+      message = "Complete the CAPTCHA yourself, then press Continue before submitting.";
+    } else if (binding) {
+      const label = safety?.target_label ? `“${safety.target_label}”` : "this action";
+      message = `Confirm ${label}? It may submit or pay.`;
+    } else {
+      message = "Could not verify the exact target for confirmation. Complete the step manually if appropriate.";
+    }
     confirmFocus = binding && pageWindowId !== null
       ? { binding, tabId, windowId: pageWindowId, lost: false }
       : null;
@@ -872,20 +897,15 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
       type: "SAFETY_STOP",
       run_id: runId,
       step,
-      action,
+      action: manual || captcha ? { ...action, value: null, reason: message } : action,
       pending_confirm: binding,
-      message: binding
-        ? safety?.target_label
-          ? `Confirm “${safety.target_label}”? It may submit or pay.`
-          : "Confirm this action? It may submit or pay."
-        : "Could not verify the exact target for confirmation. Complete the step manually if appropriate.",
+      message,
       log_entry: logEntry,
       page_hash: pageHash,
     });
     return;
   }
-  const guideTarget = pageState.elements.find((element) => element.id === action.element_id);
-  activeGuide = mode === "guide" && guideTarget?.sensitive == null && guideTarget?.input_type !== "file"
+  activeGuide = mode === "guide"
     ? { runId, tabId, snapshotId }
     : null;
   await dispatch({
@@ -894,7 +914,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     step,
     action,
     amber_warning: needsWarning,
-    message: needsWarning ? AMBER_WARNING : action.reason || null,
+    message: withBanner(needsWarning ? AMBER_WARNING : action.reason ?? "") || null,
     log_entry: logEntry,
     page_hash: pageHash,
   });

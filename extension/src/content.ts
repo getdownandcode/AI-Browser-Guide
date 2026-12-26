@@ -1,7 +1,7 @@
 import type { ConfirmBinding, ContentToWorkerMessage, SafetyAction, SensitiveKind } from "./core/messages";
 import { isTrustedExtensionSender, validateMessage } from "./core/messages";
 import { isConfirmTargetAvailable, isConfirmTargetCurrent } from "./core/confirm";
-import { observe, type ObserveResult } from "./core/page-observer";
+import { observe, readVisibleFrameFlags, type ObserveResult } from "./core/page-observer";
 import { describeConfirmTarget } from "./content-confirm";
 import { clearCursor, showCursor } from "./content-cursor";
 import { isUnwatchableGuideTarget, waitForDomQuiet, watchGuideSignal } from "./content-guide";
@@ -147,6 +147,14 @@ if (!window.__aiBrowserGuideContentLoaded) {
         if (node?.isConnected && node.ownerDocument === document) {
           const target = describeConfirmTarget(node, action);
           confirmation = null;
+          // Even SAFE-labelled GET forms and implicit Enter can submit a CAPTCHA.
+          // No approval binding is issued for a manual-only action.
+          const frames = readVisibleFrameFlags(document);
+          if (frames.has_payment_frame || (frames.has_captcha && (target.form || target.needsConfirm)) ||
+              isUnwatchableGuideTarget(node, stickySensitive)) {
+            sendResponse(reply);
+            return false;
+          }
           reply.status = target.needsConfirm ? "confirm" : "clear";
           if (target.needsConfirm) reply.target_label = target.targetLabel;
           if (target.needsConfirm && isConfirmTargetAvailable(target)) {
@@ -162,15 +170,20 @@ if (!window.__aiBrowserGuideContentLoaded) {
     if (result.message.type === "CHECK_CONFIRM_TARGET") {
       const { run_id, binding } = result.message;
       const node = activeSnapshot?.elementMap.get(binding.element_id)?.deref();
+      const frames = readVisibleFrameFlags(document);
+      const liveTarget = node && confirmation ? describeConfirmTarget(node, confirmation.action) : null;
       const reply: ContentToWorkerMessage = {
         type: "CONFIRM_TARGET_RESULT",
         run_id,
         valid: Boolean(
-          confirmation && run_id === latestRunId && run_id === observationRunId &&
+          confirmation && liveTarget && !frames.has_payment_frame &&
+          !frames.has_captcha &&
+          run_id === latestRunId && run_id === observationRunId &&
           activeSnapshot?.pageState.snapshot_id === binding.snapshot_id &&
           node?.isConnected && node.ownerDocument === document &&
+          !isUnwatchableGuideTarget(node, stickySensitive) &&
           isConfirmTargetCurrent(binding, confirmation.binding, confirmation.target,
-            describeConfirmTarget(node, confirmation.action), location.href),
+            liveTarget, location.href),
         ),
       };
       sendResponse(reply);
@@ -196,11 +209,14 @@ if (!window.__aiBrowserGuideContentLoaded) {
       activeRunId = run_id;
       const protectedTarget = listed?.sensitive != null || listed?.input_type === "file" ||
         (target !== null && isUnwatchableGuideTarget(target, stickySensitive));
-      if (!protectedTarget && observationUrl !== location.href) {
+      const blockedSubmit = activeSnapshot.pageState.has_captcha && amber_warning;
+      if (!protectedTarget && !blockedSubmit && observationUrl !== location.href) {
         report("url_changed");
         return false;
       }
-      if (!protectedTarget) activeSignal = watchGuideSignal(target, action.action, observationUrl, stickySensitive, report);
+      if (!protectedTarget && !blockedSubmit) {
+        activeSignal = watchGuideSignal(target, action.action, observationUrl, stickySensitive, report);
+      }
       if (!target || observationUrl !== location.href) return false;
 
       void showCursor({

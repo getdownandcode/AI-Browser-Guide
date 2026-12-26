@@ -86,6 +86,7 @@ export type TaskEffect =
       task_id: string;
       status: "done" | "failed" | "stopped";
       failure_reason: string | null;
+      previous?: ReturnType<typeof buildStepPayload>["previous"];
     };
 
 export type TaskEvent =
@@ -125,6 +126,7 @@ export type TaskEvent =
       page_hash?: string | null;
     }
   | { type: "USER_ACTED"; run_id: number; snapshot_id: string }
+  | { type: "PAYMENT_FRAME"; run_id: number }
   | { type: "CONTINUE"; run_id: number }
   | { type: "USER_REPLY"; run_id: number; text: string }
   | { type: "CONFIRM"; run_id: number; decision: "approve" | "reject" }
@@ -434,6 +436,28 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
       };
     }
 
+    case "PAYMENT_FRAME": {
+      if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
+      const message = "Payment frame detected. Submit is blocked until you handle it yourself, then press Continue.";
+      return {
+        nextState: {
+          ...state,
+          status: "waiting_user",
+          reason: "safety",
+          pause_reason: null,
+          amber_warning: true,
+          message,
+          pending_action: null,
+          pending_confirm: null,
+          pending_page_hash: null,
+          request_id: null,
+          last_error: null,
+          ui_log: appendLog(state.ui_log, "Safety stop: payment frame"),
+        },
+        effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
+      };
+    }
+
     case "USER_ACTED":
     case "CONTINUE":
     case "USER_REPLY": {
@@ -448,9 +472,13 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
         return noop(state);
       }
       const nextRunId = state.run_id + 1;
-      const pendingResult = event.type === "CONTINUE" && state.last_error === "occluded"
-        ? resolvedStepResult(state, null, false, "occluded")
-        : resolvedStepResult(state, event.type === "USER_REPLY" ? event.text : null);
+      // Manual Continue from a hard safety stop only re-observes the page. The
+      // blocked action was never executed, so there is no previous success to report.
+      const pendingResult = event.type === "CONTINUE" && state.reason === "safety"
+        ? state.pending_result
+        : event.type === "CONTINUE" && state.last_error === "occluded"
+          ? resolvedStepResult(state, null, false, "occluded")
+          : resolvedStepResult(state, event.type === "USER_REPLY" ? event.text : null);
       return {
         nextState: {
           ...state,
@@ -1028,6 +1056,9 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           task_id: state.task_id,
           status: "stopped",
           failure_reason: null,
+          ...(state.pending_result ? {
+            previous: buildStepPayload(state.pending_result, state.pending_result.page_hash ?? "").previous,
+          } : {}),
         });
       }
       effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });

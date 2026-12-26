@@ -32,6 +32,7 @@ import {
   observe,
   rankCandidates,
   readSensitiveKind,
+  readVisibleFrameFlags,
   stripUrlQueryAndFragment,
   truncateText,
   withFieldsetLegend,
@@ -1461,6 +1462,12 @@ test("classifyIframeUrl and observe compute iframe flags without reading inside 
   assert.equal(state.iframe_count, 3);
   assert.equal(state.has_captcha, true);
   assert.equal(state.has_payment_frame, true);
+  assert.deepEqual(readVisibleFrameFlags(doc), { has_captcha: true, has_payment_frame: true });
+  captchaFrame.style.display = "none";
+  paymentFrame.style.display = "none";
+  assert.deepEqual(readVisibleFrameFlags(doc), { has_captcha: false, has_payment_frame: false });
+  paymentFrame.style.display = "block";
+  assert.deepEqual(readVisibleFrameFlags(doc), { has_captcha: false, has_payment_frame: true });
 });
 
 test("observe maps hidden file inputs to their visible label or sibling trigger button", () => {
@@ -1666,6 +1673,9 @@ test("reduceTask enforces docs/behavior.md transitions, Pause/Resume, Stop final
   const stopped = reduceTask(rej2.nextState, { type: "STOP" });
   assert.equal(stopped.nextState.status, "stopped");
   assert.ok(stopped.effects.some((e) => e.type === "END_TASK" && e.status === "stopped"));
+  assert.deepEqual(stopped.effects.find((e) => e.type === "END_TASK")?.previous, {
+    step: 3, success: false, error: "user_rejected", state_changed: false,
+  });
   assert.deepEqual(reduceTask(stopped.nextState, { type: "RESUME" }).effects, []);
   assert.deepEqual(
     reduceTask(stopped.nextState, { type: "CONTINUE", run_id: stopped.nextState.run_id }).effects,
@@ -2569,4 +2579,47 @@ test("Confirm goes stale if navigation starts before or during the live target c
     next = navigating;
     return true;
   }), "stale");
+});
+
+
+test("payment pauses retain unsent results and manual safety Continue never invents success", () => {
+  const pending = { step: 2, success: false, error: "user_rejected" as const, page_hash: "old", user_reply: null };
+  const running = {
+    ...INITIAL_TASK_SESSION, task_id: "t-payment", tab_id: 10,
+    status: "running" as const, run_id: 4, step: 2, pending_result: pending,
+  };
+  const blocked = reduceTask(running, { type: "PAYMENT_FRAME", run_id: 4 });
+  assert.equal(blocked.nextState.status, "waiting_user");
+  assert.equal(blocked.nextState.reason, "safety");
+  assert.equal(blocked.nextState.pending_result, pending);
+  assert.equal(blocked.effects.some((effect) => effect.type === "REQUEST_STEP"), false);
+  assert.deepEqual(reduceTask(blocked.nextState, { type: "USER_ACTED", run_id: 4, snapshot_id: "s4" }).effects, []);
+  const continued = reduceTask(blocked.nextState, { type: "CONTINUE", run_id: 4 });
+  assert.equal(continued.nextState.pending_result, pending);
+  assert.deepEqual(buildStepPayload(continued.nextState.pending_result, "new").previous, {
+    step: 2, success: false, error: "user_rejected", state_changed: true,
+  });
+  for (const input of ["password", "otp", "card", "captcha", "file"]) {
+    const action = { snapshot_id: "s4", action: "type" as const, element_id: 1 };
+    const manual = reduceTask({ ...running, pending_result: null }, {
+      type: "SAFETY_STOP", run_id: 4, step: 3, action,
+      message: `Complete ${input} manually`, pending_confirm: null, log_entry: "Safety stop",
+    });
+    assert.equal(manual.nextState.reason, "safety");
+    assert.equal(reduceTask(manual.nextState, { type: "CONTINUE", run_id: 4 }).nextState.pending_result, null);
+  }
+});
+
+test("hidden file triggers and nested interactive captions have no duplicate clickable entry", () => {
+  const doc = createFakeDocument();
+  const body = append(doc, makeElement(doc, "body"));
+  const wrapper = append(body, makeElement(doc, "div"));
+  const trigger = append(wrapper, makeElement(doc, "button", { text: "Choose file" }));
+  append(trigger, makeElement(doc, "span", { attrs: { role: "button" }, text: "Upload" }));
+  append(wrapper, makeElement(doc, "input", { type: "file", display: "none", rect: ZERO_RECT }));
+  const observed = observe(doc);
+  assert.equal(observed.pageState.elements.length, 1);
+  assert.equal(observed.pageState.elements[0].input_type, "file");
+  assert.equal(observed.triggerMap.get(observed.pageState.elements[0].id)?.deref(), trigger);
+  assert.equal(observed.pageState.omitted_count, 0);
 });

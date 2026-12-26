@@ -175,7 +175,7 @@ def validate_and_harden_action(
             )
 
     # Code may raise risk, never lower it; strip value on sensitive targets.
-    if target is not None and target.sensitive is not None:
+    if target is not None and (target.sensitive is not None or target.input_type == "file"):
         reasons = list(action.risk_reasons)
         if "sensitive_target" not in reasons:
             reasons.append("sensitive_target")
