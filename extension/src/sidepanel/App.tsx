@@ -172,6 +172,28 @@ export function App() {
     taskState.status === "running" ||
     taskState.status === "waiting_user" ||
     taskState.status === "paused";
+  const waitingForUser = taskState.status === "waiting_user";
+  const isSafetyStop = waitingForUser && taskState.reason === "safety";
+  const isAmberWarning = waitingForUser && taskState.guide_warning;
+  const panelTone = isSafetyStop ? "amber-safety" : isAmberWarning ? "amber-warning" : mode;
+
+  // Reopening the panel must reflect the worker's active mode, including paused tasks.
+  useEffect(() => {
+    if (!isActive) return;
+    let live = true;
+    const restore = (state: unknown) => {
+      if (!live || !state || typeof state !== "object" || !("mode" in state)) return;
+      if (state.mode === "guide" || state.mode === "do") setMode(state.mode);
+    };
+    const changed = (changes: Record<string, chrome.storage.StorageChange>) =>
+      restore(changes.task_session_state?.newValue);
+    chrome.storage.session.onChanged.addListener(changed);
+    void chrome.storage.session.get("task_session_state").then((data) => restore(data.task_session_state));
+    return () => {
+      live = false;
+      chrome.storage.session.onChanged.removeListener(changed);
+    };
+  }, [isActive]);
 
   async function sendControl(
     message: Extract<PanelToWorkerMessage, { type: "PAUSE" | "RESUME" | "STOP" | "CONTINUE" | "USER_REPLY" }>,
@@ -294,7 +316,7 @@ export function App() {
       </section>
 
       <section className="forest-zone">
-        <div className="mode-block">
+        <div className="mode-block" data-mode={mode}>
           <div className="mode-actions">
             <div className="segmented" role="group" aria-label="Mode">
               {MODES.map((option) => (
@@ -354,21 +376,26 @@ export function App() {
           {(taskState.ui_log.length > 0 || taskState.message) && (
             <div
               className="step-log"
-              aria-live="polite"
+              aria-live={isSafetyStop ? "assertive" : "polite"}
               data-status={taskState.status}
+              data-tone={panelTone}
             >
               {taskState.ui_log.map((entry, index) => (
                 <p key={`${index}-${entry}`} className="step-log__entry">
                   {entry}
                 </p>
               ))}
-                {taskState.message && (
-                  <p className={taskState.guide_warning
-                    ? "step-log__entry step-log__warning" : "step-log__entry"}>
-                    {taskState.message}
-                  </p>
-                )}
-                {taskState.status === "waiting_user" && !taskState.pending_confirm && (
+              {taskState.message && (
+                <div className={isSafetyStop || isAmberWarning ? "step-log__notice" : undefined}>
+                  {(isSafetyStop || isAmberWarning) && (
+                    <span className="step-log__notice-label">
+                      {isSafetyStop ? "Blocked for safety" : "Warning"}
+                    </span>
+                  )}
+                  <p className="step-log__entry">{taskState.message}</p>
+                </div>
+              )}
+                {waitingForUser && !taskState.pending_confirm && (
                   <div className="reply-block">
                     {taskState.reason === "question" && (
                       <textarea
@@ -405,14 +432,18 @@ export function App() {
                   </div>
                 )}
                 {taskState.pending_confirm && (
-                  <div className="task-buttons">
+                  <div
+                    className="task-buttons"
+                    role="group"
+                    aria-label="Confirm this action"
+                  >
                     <button
                       type="button"
                       className="control-button"
                       onClick={() => void confirmTarget("approve")}
                       disabled={confirmingRun === taskState.run_id}
                     >
-                      Confirm
+                      Approve
                     </button>
                     <button
                       type="button"
@@ -431,7 +462,6 @@ export function App() {
           )}
         </div>
 
-        {/* TEMPORARY (Ticket 03): connection check; replaced by task controls in Ticket 13. */}
         <div className="utility">
           <div className="utility-rule" aria-hidden="true" />
           <div className="utility-row">

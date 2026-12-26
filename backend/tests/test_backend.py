@@ -452,6 +452,15 @@ def test_per_action_placeholder_disabled_and_sensitive_hardening() -> None:
     assert hardened.risk == "high"
     assert "sensitive_target" in hardened.risk_reasons
 
+    file_page = page.model_copy(deep=True)
+    file_page.elements[0].input_type = "file"
+    upload = validate_and_harden_action(
+        Action(snapshot_id="s1", action="type", element_id=1, value="sample.txt"),
+        file_page,
+        [],
+    )
+    assert upload.value is None and upload.risk == "high"
+
     # Input length cap (500 chars) rejects oversized goal/user_reply/value.
     over = "a" * 501
     with pytest.raises(ActionValidationError) as exc_info:

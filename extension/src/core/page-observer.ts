@@ -359,7 +359,17 @@ export function observe(
     });
   });
 
-  const selected = rankCandidates(candidates).slice(0, MAX_PAGE_ELEMENTS);
+  // A file picker has one manual-only entry. Its visible trigger must not also
+  // appear as an ordinary clickable button (including nested interactive nodes).
+  const fileTriggers = new Set(candidates.flatMap(({ trigger }) => trigger ? [trigger] : []));
+  const uniqueCandidates = fileTriggers.size === 0 ? candidates : candidates.filter(({ element, trigger }) => {
+    if (trigger) return true;
+    for (let node: Element | null = element; node; node = composedParent(node)) {
+      if (fileTriggers.has(node)) return false;
+    }
+    return true;
+  });
+  const selected = rankCandidates(uniqueCandidates).slice(0, MAX_PAGE_ELEMENTS);
   const elements: PageElement[] = [];
   const mapEntries: Array<readonly [number, Element]> = [];
   const triggerEntries: Array<readonly [number, Element]> = [];
@@ -388,7 +398,7 @@ export function observe(
     headings,
     alerts,
     text: collectPageText(doc, isSensitiveControl),
-    omitted_count: Math.max(0, candidates.length - selected.length),
+    omitted_count: Math.max(0, uniqueCandidates.length - selected.length),
     has_captcha: hasCaptcha,
     has_payment_frame: hasPaymentFrame,
     iframe_count: iframeCount,
@@ -401,6 +411,18 @@ export function observe(
     triggerMap: createElementMap(triggerEntries),
     redactions: [],
   };
+}
+
+/** Recheck frame metadata without reading controls or entering an iframe. */
+export function readVisibleFrameFlags(doc: Document): { has_captcha: boolean; has_payment_frame: boolean } {
+  const flags = { has_captcha: false, has_payment_frame: false };
+  walkElements(doc, (element) => {
+    if (element.localName.toLowerCase() !== "iframe" || !isElementVisible(element)) return;
+    const kind = classifyIframeUrl(element.getAttribute("src"), doc.URL ?? doc.location?.href ?? "");
+    if (kind === "captcha") flags.has_captcha = true;
+    if (kind === "payment") flags.has_payment_frame = true;
+  });
+  return flags;
 }
 
 /** Shared DOM + open shadow-root DFS walker; return `false` from visit to stop early. */

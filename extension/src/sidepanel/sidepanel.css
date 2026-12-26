@@ -31,6 +31,16 @@
   --ground-muted: #a9b49c;
   --ground-line: rgba(238, 241, 230, 0.16);
   --ground-warn: #f2d3b3;
+  /* Mode and safety signals, aligned with the on-page cursor tones. */
+  --guide: #2563eb;
+  --guide-glow: #60a5fa;
+  --do: #15803d;
+  --do-glow: #4ade80;
+  --amber-glow: #fbbf24;
+  --amber-ink: #fef3c7;
+  --amber-ink-strong: #fff7e6;
+  --amber-surface: rgba(217, 119, 6, 0.14);
+  --amber-surface-strong: rgba(217, 119, 6, 0.22);
   --pill-bg: #ffffff;
   --pill-ink: #11140d;
   --track-bg: rgba(238, 241, 230, 0.045);
@@ -294,14 +304,22 @@ body {
 }
 
 .mode-block {
+  --mode-accent: var(--guide-glow);
+  --mode-soft: rgba(96, 165, 250, 0.18);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 12px;
 }
 
+.mode-block[data-mode="do"] {
+  --mode-accent: var(--do-glow);
+  --mode-soft: rgba(74, 222, 128, 0.16);
+}
+
 .mode-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -400,12 +418,23 @@ body {
 }
 
 .step-log {
+  --tone-accent: var(--guide-glow);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   width: 100%;
-  padding-top: 8px;
+  padding: 10px 0 0 12px;
   border-top: 1px solid var(--ground-line);
+  border-left: 2px solid var(--tone-accent);
+}
+
+.step-log[data-tone="do"] {
+  --tone-accent: var(--do-glow);
+}
+
+.step-log[data-tone="amber-warning"],
+.step-log[data-tone="amber-safety"] {
+  --tone-accent: var(--amber-glow);
 }
 
 .step-log__entry {
@@ -417,8 +446,39 @@ body {
   overflow-wrap: break-word;
 }
 
-.step-log__warning {
-  color: var(--ground-warn);
+.step-log__notice {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px 10px;
+  border: 1px solid rgba(251, 191, 36, 0.36);
+  border-left: 3px solid var(--amber-glow);
+  border-radius: 8px;
+  background: var(--amber-surface);
+}
+
+[data-tone="amber-safety"] .step-log__notice {
+  border-color: rgba(251, 191, 36, 0.62);
+  border-left-width: 4px;
+  background: var(--amber-surface-strong);
+  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.12);
+}
+
+.step-log__notice-label {
+  color: var(--amber-ink);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.step-log__notice .step-log__entry {
+  color: var(--amber-ink);
+}
+
+[data-tone="amber-safety"] .step-log__notice .step-log__entry {
+  color: var(--amber-ink-strong);
 }
 
 .step-log__error {
@@ -463,9 +523,17 @@ body {
 }
 
 .segment.active {
-  background: var(--pill-bg);
-  color: var(--pill-ink);
   font-weight: 500;
+}
+
+[data-mode="guide"] .segment.active {
+  background: var(--guide);
+  color: #ffffff;
+}
+
+[data-mode="do"] .segment.active {
+  background: var(--do);
+  color: #ffffff;
 }
 
 .segment:focus-visible {
@@ -474,11 +542,24 @@ body {
 }
 
 .mode-description {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin: 0;
   color: var(--ground-muted);
   font-size: 13px;
   font-weight: 400;
   line-height: 1.45;
+}
+
+.mode-description::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mode-accent);
+  box-shadow: 0 0 0 3px var(--mode-soft);
 }
 
 /* Quiet temporary Ticket 03 utility */
