@@ -17,6 +17,7 @@ export interface CursorShowOptions {
   tone: CursorTone;
   tooltip?: string | null;
   isStillValid?: () => boolean;
+  viewport?: boolean;
 }
 
 export type CursorMoveResult =
@@ -25,7 +26,7 @@ export type CursorMoveResult =
 
 interface ActiveCursor {
   host: HTMLDivElement;
-  attach: (target: Element, tone: CursorTone, label: string | null) => void;
+  attach: (target: Element, tone: CursorTone, label: string | null, viewport: boolean) => void;
   cleanup: () => void;
 }
 
@@ -230,6 +231,7 @@ function createCursorHost(): ActiveCursor {
 
   let currentTarget: WeakRef<Element> | null = null;
   let lastKey = "";
+  let viewportTarget = false;
 
   const hide = (): void => {
     ring.style.display = "none";
@@ -238,7 +240,7 @@ function createCursorHost(): ActiveCursor {
   };
 
   const position = (animatePointer: boolean): void => {
-    const rect = getVisibleRect(currentTarget?.deref());
+    const rect = viewportTarget ? new DOMRect(0, 0, window.innerWidth, window.innerHeight) : getVisibleRect(currentTarget?.deref());
     if (!rect) {
       hide();
       return;
@@ -285,7 +287,8 @@ function createCursorHost(): ActiveCursor {
 
   return {
     host: overlay.host,
-    attach: (target: Element, tone: CursorTone, label: string | null) => {
+    attach: (target: Element, tone: CursorTone, label: string | null, viewport: boolean) => {
+      viewportTarget = viewport;
       resizeObserver?.disconnect();
       currentTarget = new WeakRef(target);
       layer.dataset.tone = tone;
@@ -319,7 +322,7 @@ export async function showCursor(
     return { ok: false, error: "not_found" };
   }
 
-  target.scrollIntoView({
+  if (!options.viewport) target.scrollIntoView({
     block: "center",
     inline: "nearest",
     behavior: "instant",
@@ -332,7 +335,7 @@ export async function showCursor(
     return { ok: false, error: "not_found" };
   }
 
-  const occluded = isElementOccluded(target);
+  const occluded = !options.viewport && isElementOccluded(target);
   const effectiveTone: CursorTone = occluded ? "amber" : options.tone;
   const tooltipText =
     options.tooltip?.trim() || (occluded ? "Element is covered" : null);
@@ -341,8 +344,13 @@ export async function showCursor(
     activeCursor?.cleanup();
     activeCursor = createCursorHost();
   }
-  activeCursor.attach(target, effectiveTone, tooltipText);
+  activeCursor.attach(target, effectiveTone, tooltipText, options.viewport ?? false);
 
+  // Let the green pointer arrive before a Do action and allow Stop to cancel it.
+  if (effectiveTone === "do") {
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    if (isCancelled()) return { ok: false, error: "cancelled" };
+  }
   return { ok: true, occluded };
 }
 

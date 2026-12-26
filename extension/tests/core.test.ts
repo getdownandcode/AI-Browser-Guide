@@ -26,7 +26,7 @@ import {
   classifySensitiveText,
   createElementMap,
   createSnapshotId,
-  hashPageState,
+  hashPageState, hashAction,
   isSensitiveValueText,
   normalizeWhitespace,
   observe,
@@ -1835,11 +1835,13 @@ test("Confirm cannot proceed before validation, and a stale result discards and 
   assert.equal(stale.nextState.run_id, 8);
   assert.ok(stale.effects.some((effect) => effect.type === "REQUEST_STEP" && effect.run_id === 8));
   const verified = reduceTask({ ...waiting, last_error: "stale_snapshot" }, checked);
-  assert.equal(verified.nextState.status, "waiting_user");
-  assert.equal(verified.nextState.reason, "guide_action");
+  assert.equal(verified.nextState.status, "running");
+  assert.equal(verified.nextState.reason, null);
   assert.equal(verified.nextState.pending_confirm, null);
   assert.equal(verified.nextState.last_error, null);
-  assert.match(verified.nextState.message, /Complete the step on the page/);
+  assert.deepEqual(verified.effects.filter((effect) => effect.type === "ACT"), [
+    { type: "ACT", run_id: 7, action, binding },
+  ], "only a verified binding may execute, once");
   assert.deepEqual(reduceTask(verified.nextState, checked).effects, [], "a completed check cannot be replayed");
 });
 
@@ -2391,6 +2393,11 @@ test("hashPageState is stable across observations and reflects visible page chan
     headings: ["Buses"], alerts: [], text: "From Mysuru", omitted_count: 0,
     has_captcha: false, has_payment_frame: false, iframe_count: 0, elements: [element],
   };
+  const click = { action: "click", element_id: 1, snapshot_id: "s1" } as const;
+  const renumbered = { ...element, id: 8 };
+  const later = { ...click, element_id: 8, snapshot_id: "s2" };
+  assert.equal(hashAction(click, page), hashAction(later, { ...page, elements: [renumbered] }));
+  assert.notEqual(hashAction(click, page), hashAction(later, { ...page, elements: [element, renumbered] }));
   const baseline = hashPageState(page);
   assert.notEqual(hashPageState(page, 0, 100), baseline);
   assert.match(baseline, /^[0-9a-f]{8}$/);
@@ -2622,4 +2629,137 @@ test("hidden file triggers and nested interactive captions have no duplicate cli
   assert.equal(observed.pageState.elements[0].input_type, "file");
   assert.equal(observed.triggerMap.get(observed.pageState.elements[0].id)?.deref(), trigger);
   assert.equal(observed.pageState.omitted_count, 0);
+});
+
+test("Do reports a no-op click once and drops late results after interruption", () => {
+  const running = {
+    ...INITIAL_TASK_SESSION, status: "running" as const, task_id: "t-do", tab_id: 10,
+    run_id: 3, mode: "do" as const,
+  };
+  const step = {
+    type: "DO_STEP", run_id: 3, step: 1, action: { action: "click", snapshot_id: "s", element_id: 1 },
+    message: null, log_entry: "Click",
+  } as const;
+  const { nextState: acting, effects } = reduceTask(running, step);
+  assert.equal(effects.filter((effect) => effect.type === "ACT").length, 1);
+  assert.deepEqual(reduceTask(acting, step).effects, []);
+  const result = { type: "ACT_FINISHED", run_id: 3, success: true, state_changed: false, error: null } as const;
+  const finished = reduceTask(acting, result).nextState;
+  assert.deepEqual(buildStepPayload(finished.pending_result, "other").previous, {
+    step: 1, success: true, state_changed: false, error: null,
+  });
+  for (const event of [
+    { type: "STOP" }, { type: "PAUSE" }, { type: "TAB_SWITCHED", active_tab_id: 11 },
+    { type: "TAB_NAVIGATED", tab_id: 10, is_restricted: false }, { type: "WORKER_RESTART" },
+  ] as const) {
+    const interrupted = reduceTask(acting, event);
+    assert.ok(interrupted.effects.some((effect) => effect.type === "CLEAR_CURSOR"));
+    assert.deepEqual(reduceTask(interrupted.nextState, result).effects, []);
+  }
+});
+
+test("MODEL_STEP fails on third identical action/page pair or 25th response", () => {
+  const running = { ...INITIAL_TASK_SESSION, task_id: "t-loop", tab_id: 10, status: "running" as const, run_id: 1 };
+  const step = (state: typeof INITIAL_TASK_SESSION, hash: string, run_id = 1) =>
+    reduceTask(state, { type: "MODEL_STEP", run_id, step: state.step + 1, action_key: "click", page_hash: hash });
+  assert.deepEqual(step(running, "h1", 99).effects, []);
+  const checkLimit = (hashes: string[], reason: string) => {
+    let state: typeof INITIAL_TASK_SESSION = running;
+    for (const hash of hashes.slice(0, -1)) {
+      const result = step(state, hash);
+      assert.equal(result.nextState.status, "running");
+      assert.equal(result.effects.some((effect) => effect.type === "END_TASK"), false);
+      state = result.nextState;
+    }
+    const last = step(state, hashes[hashes.length - 1]);
+    assert.equal(last.nextState.status, "failed");
+    assert.deepEqual(last.effects.find((effect) => effect.type === "END_TASK"), {
+      type: "END_TASK", task_id: "t-loop", status: "failed", failure_reason: reason,
+    });
+  };
+  checkLimit(["h1", "h1", "h2", "h2", "h2"], "repeated_failure");
+  checkLimit(Array.from({ length: 25 }, (_, index) => String(index)), "step_limit");
+});
+
+test("ACT_FINISHED fails with previous.error on third consecutive failure and ignores user_rejected", () => {
+  const act = (
+    state: typeof INITIAL_TASK_SESSION,
+    step: number,
+    outcome: {
+      success: boolean;
+      error: "occluded" | "not_found" | "value_rejected" | "user_rejected" | null;
+    },
+  ) => {
+    const acting = reduceTask(state, {
+      type: "DO_STEP",
+      run_id: state.run_id,
+      step,
+      action: { snapshot_id: `s-${step}`, action: "click", element_id: step },
+      message: null,
+      log_entry: `Step ${step}`,
+    }).nextState;
+    return reduceTask(acting, {
+      type: "ACT_FINISHED",
+      run_id: acting.run_id,
+      success: outcome.success,
+      error: outcome.error,
+      state_changed: outcome.success,
+    });
+  };
+
+  const running = {
+    ...INITIAL_TASK_SESSION,
+    task_id: "t-streak",
+    tab_id: 10,
+    status: "running" as const,
+    run_id: 1,
+    mode: "do" as const,
+  };
+
+  const first = act(running, 1, { success: false, error: "occluded" });
+  const second = act(first.nextState, 2, { success: false, error: "not_found" });
+  assert.equal(second.nextState.status, "running");
+  assert.equal(second.nextState.failure_streak, 2);
+  assert.equal(act(second.nextState, 3, { success: true, error: null }).nextState.failure_streak, 0);
+
+  // user_rejected must not increment failure_streak (via ACT_FINISHED or CONFIRM).
+  const rejectedAct = act(second.nextState, 3, { success: false, error: "user_rejected" });
+  assert.equal(rejectedAct.nextState.status, "running");
+  assert.equal(rejectedAct.nextState.failure_streak, 2);
+  assert.equal(rejectedAct.effects.some((effect) => effect.type === "END_TASK"), false);
+
+  const waitingConfirm = {
+    ...second.nextState, pending_result: null,
+    status: "waiting_user" as const,
+    reason: "safety" as const,
+    pending_confirm: {
+      run_id: second.nextState.run_id,
+      snapshot_id: "s-confirm",
+      element_id: 9,
+      url: "https://example.test/",
+      fingerprint: "submit",
+    },
+  };
+  const rejectedConfirm = reduceTask(waitingConfirm, {
+    type: "CONFIRM",
+    run_id: waitingConfirm.run_id,
+    decision: "reject",
+  });
+  assert.equal(rejectedConfirm.nextState.failure_streak, 2);
+  assert.equal(rejectedConfirm.effects.some((effect) => effect.type === "END_TASK"), false);
+
+  const third = act(rejectedAct.nextState, 4, { success: false, error: "value_rejected" });
+  assert.equal(third.nextState.status, "failed");
+  assert.ok(
+    third.effects.some(
+      (effect) =>
+        effect.type === "END_TASK" &&
+        effect.task_id === "t-streak" &&
+        effect.status === "failed" &&
+        effect.previous?.step === 4 &&
+        effect.previous?.success === false &&
+        effect.previous?.error === "value_rejected" &&
+        effect.previous?.state_changed === false,
+    ),
+  );
 });

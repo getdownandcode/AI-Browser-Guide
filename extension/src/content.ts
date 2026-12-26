@@ -1,10 +1,11 @@
-import type { ConfirmBinding, ContentToWorkerMessage, SafetyAction, SensitiveKind } from "./core/messages";
+import type { Action, ConfirmBinding, ContentToWorkerMessage, ErrorCode, SafetyAction, SensitiveKind } from "./core/messages";
 import { isTrustedExtensionSender, validateMessage } from "./core/messages";
 import { isConfirmTargetAvailable, isConfirmTargetCurrent } from "./core/confirm";
-import { observe, readVisibleFrameFlags, type ObserveResult } from "./core/page-observer";
+import { composedParent, observe, readVisibleFrameFlags, type ObserveResult } from "./core/page-observer";
 import { describeConfirmTarget } from "./content-confirm";
 import { clearCursor, showCursor } from "./content-cursor";
 import { isUnwatchableGuideTarget, waitForDomQuiet, watchGuideSignal } from "./content-guide";
+import { actuate } from "./content-actuator";
 import { highlightObservedElements } from "./content-highlights";
 
 declare global {
@@ -22,17 +23,28 @@ if (!window.__aiBrowserGuideContentLoaded) {
   let activeSnapshot: ObserveResult | null = null;
   let observationRunId = -1;
   let observationUrl = "";
-  let confirmation: {
+  type Confirmation = {
     action: SafetyAction;
     binding: ConfirmBinding;
     target: ReturnType<typeof describeConfirmTarget>;
-  } | null = null;
+  };
+  let confirmation: Confirmation | null = null;
+  let guidedAction: Action | null = null;
+  let approval: { confirmation: Confirmation; actionKey: string } | null = null;
+  let attemptedSnapshot: string | null = null;
+  let activeAct: AbortController | null = null;
+  const actionKey = (action: Action): string => JSON.stringify([
+    action.snapshot_id, action.action, action.element_id ?? null, action.value ?? null,
+    action.clear_first ?? true, action.press_enter ?? false, action.direction ?? null,
+  ]);
   // Monotonic watermark: older delayed GUIDE messages can never overwrite or clear a newer run.
   let latestRunId = -1;
   let activeRunId: number | null = null;
   let activeObservation: AbortController | null = null;
   let activeSignal: AbortController | null = null;
   const stopGuide = (): void => {
+    activeAct?.abort();
+    activeAct = null;
     activeSignal?.abort();
     activeSignal = null;
     activeRunId = null;
@@ -77,6 +89,9 @@ if (!window.__aiBrowserGuideContentLoaded) {
       if (run_id < latestRunId) return false;
       latestRunId = run_id;
       confirmation = null;
+      approval = null;
+      guidedAction = null;
+      attemptedSnapshot = null;
       stopGuide();
       activeObservation?.abort();
       const controller = new AbortController();
@@ -135,6 +150,7 @@ if (!window.__aiBrowserGuideContentLoaded) {
 
     if (result.message.type === "CHECK_ACTION_SAFETY") {
       const { run_id, snapshot_id, action } = result.message;
+      approval = null;
       const reply: Extract<ContentToWorkerMessage, { type: "ACTION_SAFETY_RESULT" }> = {
         type: "ACTION_SAFETY_RESULT", run_id, snapshot_id, status: "stale", binding: null, target_label: null,
       };
@@ -186,7 +202,75 @@ if (!window.__aiBrowserGuideContentLoaded) {
             liveTarget, location.href),
         ),
       };
+      approval = reply.valid && confirmation && guidedAction &&
+        guidedAction.action === confirmation.action.action &&
+        guidedAction.element_id === confirmation.action.element_id &&
+        Boolean(guidedAction.press_enter) === Boolean(confirmation.action.press_enter)
+        ? { confirmation, actionKey: actionKey(guidedAction) } : null;
       sendResponse(reply);
+    }
+
+    if (result.message.type === "ACT") {
+      const { run_id, snapshot_id, action, resolved_value } = result.message;
+      const approved = approval;
+      approval = null; // Every execution attempt consumes approval, even if stale.
+      const snapshot = activeSnapshot;
+      const node = action.element_id == null ? null : snapshot?.elementMap.get(action.element_id)?.deref() ?? null;
+      const listed = snapshot?.pageState.elements.find((item) => item.id === action.element_id);
+      const key = `${run_id}:${snapshot_id}`;
+      const reply = (outcome: { success: boolean; error: ErrorCode | null; state_changed: boolean }): void =>
+        sendResponse({ type: "ACTION_RESULT", run_id, ...outcome, target_label: listed?.label ?? null });
+      const current = (): boolean => run_id === latestRunId && run_id === observationRunId &&
+        activeSnapshot === snapshot && snapshot?.pageState.snapshot_id === snapshot_id &&
+        action.snapshot_id === snapshot_id && location.href === observationUrl;
+      if (!current() || attemptedSnapshot === key) {
+        reply({ success: false, error: "stale_snapshot", state_changed: false });
+        return false;
+      }
+      attemptedSnapshot = key;
+      stopGuide();
+      const controller = new AbortController();
+      activeAct = controller;
+      const original = node ? describeConfirmTarget(node, action) : null;
+      const privateNode = (target: Element): boolean => {
+        if (isUnwatchableGuideTarget(target, stickySensitive)) return true;
+        // Labels can activate a control that is absent from the observed map.
+        for (let ancestor: Element | null = target; ancestor; ancestor = composedParent(ancestor)) {
+          if (ancestor instanceof HTMLLabelElement && ancestor.control &&
+              isUnwatchableGuideTarget(ancestor.control, stickySensitive)) return true;
+        }
+        return false;
+      };
+      const guard = (): ErrorCode | null => {
+        if (!current() || controller.signal.aborted || document.hidden) return "stale_snapshot";
+        const frames = readVisibleFrameFlags(document);
+        if (frames.has_payment_frame) return "blocked_by_safety";
+        if ((action.action === "type" || action.action === "select") && resolved_value !== (action.value ?? null)) return "blocked_by_safety";
+        if (!node) return action.action === "scroll" && action.element_id == null ? null : "not_found";
+        if (!node.isConnected || node.ownerDocument !== document) return "not_found";
+        if (listed?.sensitive != null || listed?.input_type === "file" || snapshot?.triggerMap.has(action.element_id!) ||
+            privateNode(node)) return "blocked_by_safety";
+        // An outer editor must not select or read nested fields, even safe ones.
+        if (action.action === "type" && node instanceof HTMLElement && node.isContentEditable &&
+            node.querySelector("input,textarea,select,button,a[href],[contenteditable],[role='textbox'],[role='combobox']")) return "blocked_by_safety";
+        const live = describeConfirmTarget(node, action);
+        if (live.activationNode !== node && privateNode(live.activationNode)) return "blocked_by_safety";
+        if (!live.enabled) return "disabled";
+        if (!live.visible) return "not_found";
+        if (frames.has_captcha && (live.form || live.needsConfirm)) return "blocked_by_safety";
+        if (approved) {
+          if (approved.actionKey !== actionKey(action) ||
+              !isConfirmTargetCurrent(approved.confirmation.binding, approved.confirmation.binding,
+                approved.confirmation.target, live, location.href)) return "blocked_by_safety";
+        } else if (confirmation || live.needsConfirm) return "blocked_by_safety";
+        if (original && (live.fingerprint !== original.fingerprint || live.form !== original.form ||
+            live.activationNode !== original.activationNode)) return "stale_snapshot";
+        return null;
+      };
+      void actuate({ action, target: node, value: resolved_value, signal: controller.signal, stickySensitive, guard })
+        .then(reply).catch(() => reply({ success: false, error: "value_rejected", state_changed: false }))
+        .finally(() => { if (activeAct === controller) activeAct = null; });
+      return true;
     }
 
     if (result.message.type === "GUIDE") {
@@ -199,6 +283,7 @@ if (!window.__aiBrowserGuideContentLoaded) {
         return false;
       }
 
+      guidedAction = action;
       const id = action.element_id;
       const target = id == null ? null : resolveTarget(id);
       const listed = activeSnapshot.pageState.elements.find((element) => element.id === id);
@@ -249,6 +334,8 @@ if (!window.__aiBrowserGuideContentLoaded) {
         latestRunId = result.message.run_id;
         observationRunId = -1;
         confirmation = null;
+        approval = null;
+        guidedAction = null;
         activeObservation?.abort();
         stopGuide();
       }
