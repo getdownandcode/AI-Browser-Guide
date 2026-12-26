@@ -314,6 +314,40 @@ body {
   gap: 8px;
 }
 
+.reply-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.reply-input {
+  display: block;
+  width: 100%;
+  min-height: 52px;
+  padding: 8px 10px;
+  border: 1px solid var(--ground-line);
+  border-radius: 12px;
+  background: var(--track-bg);
+  color: var(--ground-ink);
+  caret-color: var(--ground-ink);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.reply-input::placeholder {
+  color: var(--ground-muted);
+  opacity: 1;
+}
+
+.reply-input:focus-visible {
+  outline: 2px solid var(--focus-ground);
+  outline-offset: 2px;
+}
+
 .control-button {
   padding: 8px 14px;
   border: 1px solid var(--ground-line);
@@ -327,6 +361,11 @@ body {
   cursor: pointer;
   -webkit-appearance: none;
   appearance: none;
+}
+
+.control-button:disabled {
+  cursor: default;
+  opacity: 0.45;
 }
 
 .control-button:focus-visible {

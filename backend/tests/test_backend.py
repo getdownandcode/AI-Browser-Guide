@@ -355,6 +355,12 @@ def test_history_passes_last_8_steps_without_element_ids_and_masks_sensitive_val
 def test_prompt_isolation_escapes_untrusted_page_tags_and_uses_flat_schema() -> None:
     assert "ONLY" in SYSTEM_PROMPT and "goal" in SYSTEM_PROMPT and "user_reply" in SYSTEM_PROMPT
     assert "<untrusted_page>" in SYSTEM_PROMPT
+    assert (
+        "How do I" in SYSTEM_PROMPT
+        and "return done once the target form is visible" in SYSTEM_PROMPT
+        and "what the user does next" in SYSTEM_PROMPT
+        and "change password" in SYSTEM_PROMPT
+    )
     # Flat schema: no top-level oneOf/anyOf/allOf discriminated unions.
     for union_key in ("oneOf", "anyOf", "allOf"):
         assert union_key not in FLAT_ACTION_JSON_SCHEMA

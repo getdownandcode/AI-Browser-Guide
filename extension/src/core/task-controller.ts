@@ -8,12 +8,41 @@
 import type {
   Action,
   ConfirmBinding,
+  ErrorCode,
   Mode,
   PauseReason,
   TaskStatus,
   WaitingReason,
 } from "./messages.ts";
+import { MAX_TEXT_LENGTH } from "./messages.ts";
 import { sameConfirmBinding } from "./confirm.ts";
+
+export const CONTENT_SILENCE_MESSAGE = "Close any dialog, then press Continue";
+
+/** Unreported outcome of the previous waiting step, attached to the next /step. */
+export interface PendingStepResult {
+  step: number;
+  success: boolean;
+  error: ErrorCode | null;
+  page_hash: string | null;
+  user_reply: string | null;
+}
+
+export function buildStepPayload(
+  pending: PendingStepResult | null,
+  pageHash: string,
+) {
+  if (!pending) return { previous: null, user_reply: null };
+  return {
+    previous: {
+      step: pending.step,
+      success: pending.success,
+      error: pending.error,
+      state_changed: pending.page_hash !== null && pending.page_hash !== pageHash,
+    },
+    user_reply: pending.user_reply,
+  };
+}
 
 export interface TaskSessionState {
   task_id: string | null;
@@ -34,6 +63,8 @@ export interface TaskSessionState {
   ui_log: string[];
   pending_action: Action | null;
   pending_confirm: ConfirmBinding | null;
+  pending_page_hash: string | null;
+  pending_result: PendingStepResult | null;
   request_id: string | null;
   approved_profile_origins: string[];
   last_error: string | null;
@@ -61,6 +92,7 @@ export type TaskEvent =
   | { type: "START"; goal: string; mode: Mode; tab_id: number | null }
   | { type: "SET_MODE"; mode: Mode }
   | { type: "TASK_CREATED"; run_id: number; task_id: string }
+  | { type: "RESULT_SENT"; run_id: number }
   | { type: "SET_REQUEST_ID"; run_id: number; request_id: string }
   | {
       type: "GUIDE_STEP";
@@ -71,9 +103,17 @@ export type TaskEvent =
       message: string | null;
       log_entry: string;
       last_error?: string | null;
+      page_hash?: string | null;
     }
   | { type: "GUIDE_OCCLUDED"; run_id: number }
-  | { type: "ASK_USER"; run_id: number; step: number; message: string; log_entry: string }
+  | {
+      type: "ASK_USER";
+      run_id: number;
+      step: number;
+      message: string;
+      log_entry: string;
+      page_hash?: string | null;
+    }
   | {
       type: "SAFETY_STOP";
       run_id: number;
@@ -82,6 +122,7 @@ export type TaskEvent =
       message: string;
       pending_confirm: ConfirmBinding | null;
       log_entry: string;
+      page_hash?: string | null;
     }
   | { type: "USER_ACTED"; run_id: number; snapshot_id: string }
   | { type: "CONTINUE"; run_id: number }
@@ -100,6 +141,7 @@ export type TaskEvent =
   | { type: "TAB_NAVIGATED"; tab_id: number; is_restricted: boolean }
   | { type: "RESTRICTED_PAGE"; run_id: number }
   | { type: "RATE_LIMITED"; run_id: number; retry_after_seconds: number | null }
+  | { type: "CONTENT_SILENT"; run_id: number }
   | { type: "COMPLETE"; run_id: number; step?: number; message: string; log_entry: string }
   | {
       type: "FAIL";
@@ -133,6 +175,8 @@ export const INITIAL_TASK_SESSION: TaskSessionState = {
   ui_log: [],
   pending_action: null,
   pending_confirm: null,
+  pending_page_hash: null,
+  pending_result: null,
   request_id: null,
   approved_profile_origins: [],
   last_error: null,
@@ -149,6 +193,23 @@ function appendLog(log: readonly string[], entry: string): string[] {
 
 function noop(state: TaskSessionState): ReduceResult {
   return { nextState: state, effects: [] };
+}
+
+function resolvedStepResult(
+  state: TaskSessionState,
+  userReply: string | null,
+  success = true,
+  error: ErrorCode | null = null,
+): PendingStepResult | null {
+  if (state.pending_result) return state.pending_result;
+  if (state.step < 1 || (success && state.reason !== "question" && !state.pending_action)) return null;
+  return {
+    step: state.step,
+    success,
+    error,
+    page_hash: state.pending_page_hash,
+    user_reply: userReply,
+  };
 }
 
 /** A run can be interrupted before /tasks assigned an ID. Always restart at the right seam. */
@@ -178,6 +239,8 @@ function discardConfirm(state: TaskSessionState, waitForFocus = false): ReduceRe
       run_id: runId,
       pending_confirm: null,
       pending_action: null,
+      pending_page_hash: null,
+      pending_result: null,
       request_id: null,
       reject_streak: 0,
       last_error: "stale_snapshot",
@@ -256,6 +319,11 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
       };
     }
 
+    case "RESULT_SENT": {
+      if (event.run_id !== state.run_id || !state.pending_result) return noop(state);
+      return { nextState: { ...state, pending_result: null }, effects: [{ type: "PERSIST" }] };
+    }
+
     case "SET_REQUEST_ID": {
       if (state.status !== "running" || event.run_id !== state.run_id) return noop(state);
       return {
@@ -277,6 +345,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           message: event.message,
           pending_action: event.action,
           pending_confirm: null,
+          pending_page_hash: event.page_hash ?? null,
+          pending_result: null,
           request_id: null,
           last_error: event.last_error ?? null,
           ui_log: appendLog(state.ui_log, event.log_entry),
@@ -323,6 +393,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           message: event.message,
           pending_action: null,
           pending_confirm: null,
+          pending_page_hash: event.page_hash ?? null,
+          pending_result: null,
           request_id: null,
           ui_log: appendLog(state.ui_log, event.log_entry),
         },
@@ -348,6 +420,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           message: event.message,
           pending_action: event.action,
           pending_confirm: event.pending_confirm,
+          pending_page_hash: event.page_hash ?? null,
+          pending_result: null,
           request_id: null,
           last_error: null,
           ui_log: appendLog(state.ui_log, event.log_entry),
@@ -369,9 +443,14 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           state.waiting_for_tab_focus || state.pending_action?.snapshot_id !== event.snapshot_id)) {
         return noop(state);
       }
+      if (event.type === "USER_REPLY" &&
+          (state.reason !== "question" || !event.text.trim() || event.text.length > MAX_TEXT_LENGTH)) {
+        return noop(state);
+      }
       const nextRunId = state.run_id + 1;
-      const logEntry =
-        event.type === "USER_REPLY" ? `Reply: ${event.text}` : undefined;
+      const pendingResult = event.type === "CONTINUE" && state.last_error === "occluded"
+        ? resolvedStepResult(state, null, false, "occluded")
+        : resolvedStepResult(state, event.type === "USER_REPLY" ? event.text : null);
       return {
         nextState: {
           ...state,
@@ -381,6 +460,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           amber_warning: false,
           pending_confirm: null,
           pending_action: null,
+          pending_page_hash: null,
+          pending_result: pendingResult,
           request_id: null,
           last_error: null,
           message: state.waiting_for_tab_focus
@@ -388,7 +469,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
             : "Reading page…",
           reject_streak: 0,
           run_id: nextRunId,
-          ui_log: logEntry ? appendLog(state.ui_log, logEntry) : state.ui_log,
+          ui_log: event.type === "USER_REPLY" ? appendLog(state.ui_log, "Replied") : state.ui_log,
         },
         effects: [
           { type: "CLEAR_CURSOR", tab_id: state.tab_id, run_id: state.run_id },
@@ -411,6 +492,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
         };
       }
       const nextStreak = state.reject_streak + 1;
+      const rejected = resolvedStepResult(state, null, false, "user_rejected");
       if (nextStreak >= 2) {
         return {
           nextState: {
@@ -421,6 +503,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
             amber_warning: false,
             pending_confirm: null,
             pending_action: null,
+            pending_page_hash: null,
+            pending_result: rejected,
             request_id: null,
             reject_streak: 0,
             run_id: nextRunId,
@@ -443,6 +527,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           amber_warning: false,
           pending_confirm: null,
           pending_action: null,
+          pending_page_hash: null,
+          pending_result: rejected,
           request_id: null,
           reject_streak: nextStreak,
           run_id: nextRunId,
@@ -497,6 +583,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           pause_reason: "user",
           amber_warning: false,
           pending_confirm: null,
+          pending_action: null,
+          pending_page_hash: null,
           request_id: null,
           run_id: nextRunId,
           message: "Paused.",
@@ -521,6 +609,9 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           reason: null,
           pause_reason: null,
           amber_warning: false,
+          pending_confirm: null,
+          pending_action: null,
+          pending_page_hash: null,
           request_id: null,
           last_error: null,
           run_id: nextRunId,
@@ -546,6 +637,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
             pause_reason: "worker_restart",
             amber_warning: false,
             pending_confirm: null,
+            pending_action: null,
+            pending_page_hash: null,
             request_id: null,
             waiting_for_tab_focus: false,
             run_id: nextRunId,
@@ -797,6 +890,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           amber_warning: false,
           pending_action: null,
           pending_confirm: null,
+          pending_page_hash: null,
+          pending_result: null,
           request_id: null,
           run_id: nextRunId,
           last_error: "tab_closed",
@@ -891,6 +986,35 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
       };
     }
 
+    case "CONTENT_SILENT": {
+      if (event.run_id !== state.run_id ||
+          (state.status !== "running" && state.status !== "waiting_user")) return noop(state);
+      const nextRunId = state.run_id + 1;
+      return {
+        nextState: {
+          ...state,
+          status: "waiting_user",
+          reason: "guide_action",
+          pause_reason: null,
+          amber_warning: false,
+          pending_action: null,
+          pending_confirm: null,
+          request_id: null,
+          reject_streak: 0,
+          run_id: nextRunId,
+          last_error: "timeout",
+          message: CONTENT_SILENCE_MESSAGE,
+          ui_log: appendLog(state.ui_log, "Waiting: page did not respond"),
+        },
+        effects: [
+          { type: "ABORT_FETCH" },
+          { type: "CLEAR_CURSOR" },
+          { type: "PERSIST" },
+          { type: "EMIT_STATE" },
+        ],
+      };
+    }
+
     case "STOP": {
       if (!isActiveStatus(state.status)) return noop(state);
       const nextRunId = state.run_id + 1;
@@ -916,6 +1040,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           amber_warning: false,
           pending_action: null,
           pending_confirm: null,
+          pending_page_hash: null,
+          pending_result: null,
           request_id: null,
           run_id: nextRunId,
           message: "Stopped.",
@@ -950,6 +1076,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           amber_warning: false,
           pending_action: null,
           pending_confirm: null,
+          pending_page_hash: null,
+          pending_result: null,
           request_id: null,
           step: event.step ?? state.step,
           message: event.message,
@@ -985,6 +1113,8 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           amber_warning: false,
           pending_action: null,
           pending_confirm: null,
+          pending_page_hash: null,
+          pending_result: null,
           request_id: null,
           last_error: event.error,
           message: event.message,

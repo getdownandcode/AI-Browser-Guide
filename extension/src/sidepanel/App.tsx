@@ -143,12 +143,15 @@ export function App() {
   const [taskState, setTaskState] = useState<TaskSnapshot>(INITIAL_TASK);
   const [starting, setStarting] = useState(false);
   const [confirmingRun, setConfirmingRun] = useState<number | null>(null);
+  const [replyText, setReplyText] = useState("");
 
   const applyStateUpdate = (
     msg: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>,
   ) => {
     setTaskState((prev) => (msg.run_id >= prev.run_id ? toTaskSnapshot(msg) : prev));
   };
+
+  useEffect(() => setReplyText(""), [taskState.run_id, taskState.reason]);
 
   useEffect(() => {
     const onMessage = (message: unknown, sender: chrome.runtime.MessageSender) => {
@@ -171,7 +174,7 @@ export function App() {
     taskState.status === "paused";
 
   async function sendControl(
-    message: Extract<PanelToWorkerMessage, { type: "PAUSE" | "RESUME" | "STOP" | "CONTINUE" }>,
+    message: Extract<PanelToWorkerMessage, { type: "PAUSE" | "RESUME" | "STOP" | "CONTINUE" | "USER_REPLY" }>,
   ) {
     const response = await sendTaskCommand(message);
     if (response) applyStateUpdate(response);
@@ -365,9 +368,32 @@ export function App() {
                     {taskState.message}
                   </p>
                 )}
-                {taskState.status === "waiting_user" && !taskState.pending_confirm &&
-                  (taskState.reason === "guide_action" || taskState.reason === "safety") && (
+                {taskState.status === "waiting_user" && !taskState.pending_confirm && (
+                  <div className="reply-block">
+                    {taskState.reason === "question" && (
+                      <textarea
+                        className="reply-input"
+                        aria-label="Your reply"
+                        rows={2}
+                        maxLength={MAX_TEXT_LENGTH}
+                        value={replyText}
+                        onChange={(event) => setReplyText(event.target.value)}
+                        placeholder="Type your reply…"
+                      />
+                    )}
                     <div className="task-buttons">
+                      {taskState.reason === "question" && (
+                        <button
+                          type="button"
+                          className="control-button"
+                          onClick={() => void sendControl({
+                            type: "USER_REPLY", run_id: taskState.run_id, text: replyText.trim(),
+                          })}
+                          disabled={!replyText.trim()}
+                        >
+                          Reply
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="control-button"
@@ -376,7 +402,8 @@ export function App() {
                         Continue
                       </button>
                     </div>
-                  )}
+                  </div>
+                )}
                 {taskState.pending_confirm && (
                   <div className="task-buttons">
                     <button

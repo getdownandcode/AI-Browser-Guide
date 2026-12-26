@@ -90,7 +90,7 @@ Confirm checks are local. For Enter, the binding's element ID identifies the ori
 FastAPI on `127.0.0.1:8000`, no login. Fix extension ID with manifest `"key"` (keep private `.pem` out of git). Accept `Host` `127.0.0.1:8000` or `localhost:8000` only. Require `Origin` = `EXTENSION_ORIGIN` (also for CORS); missing `Origin` returns `403`.
 
 ## Storage and races
-- `storage.session` (written by service worker only): `task_id, tab_id, tab_stack, pending_initial_popup_ids, waiting_for_tab_focus, status, reason, pause_reason, amber_warning, run_id, step, ui_log, pending_action, pending_confirm, request_id, approved_profile_origins`
+- `storage.session` (written by service worker only): `task_id, tab_id, tab_stack, pending_initial_popup_ids, waiting_for_tab_focus, status, reason, pause_reason, amber_warning, run_id, step, ui_log, pending_action, pending_confirm, pending_page_hash, pending_result, request_id, approved_profile_origins`
 - `storage.local`: `profile, settings`
 - Stop or Pause: increment `run_id` and abort the fetch (`AbortController`). After every `await`, drop the result if `run_id` changed. Content script checks `run_id` before acting.
 
