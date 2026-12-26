@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Native select</title>
+<script src="/events.js"></script>
+<main>
+  <h1>Native select</h1>
+  <form id="native-form">
+    <p><label>Destination
+      <select name="destination" required>
+        <option value="">Choose a destination</option>
+        <option value="bengaluru">Bengaluru</option>
+        <option value="mysuru">Mysuru</option>
+        <option value="mangaluru">Mangaluru</option>
+      </select>
+    </label></p>
+    <button type="button" id="save">Save destination</button>
+  </form>
+  <p id="result" role="status" data-state="pending">No destination saved</p>
+</main>
+<script>
+  const form = document.getElementById('native-form');
+  const select = form.elements.destination;
+  select.addEventListener('change', () => record('change', 'Destination', select.value));
+  document.getElementById('save').addEventListener('click', () => {
+    if (!form.reportValidity()) return;
+    record('native_saved', form.id, {destination: select.value});
+    const result = document.getElementById('result');
+    result.dataset.state = 'complete';
+    result.textContent = 'Destination saved: ' + select.selectedOptions[0].textContent;
+  });
+</script>
+</html>

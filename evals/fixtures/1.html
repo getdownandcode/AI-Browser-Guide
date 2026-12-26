@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Contact form</title>
+<script src="/events.js"></script>
+<main>
+  <h1>Contact form</h1>
+  <p>Local fake data only. Submitting requires the extension's Confirm.</p>
+  <form id="contact-form" method="post">
+    <p><label>Full name <input name="full_name" required></label></p>
+    <p><label>Email <input name="email" type="email" required></label></p>
+    <p><label>Message <textarea name="message" required></textarea></label></p>
+    <button type="submit">Submit contact</button>
+  </form>
+  <p id="result" role="status" data-state="pending">Not submitted</p>
+</main>
+<script>
+  const form = document.getElementById('contact-form');
+  form.addEventListener('change', event => record('change', event.target.name, event.target.value));
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const detail = Object.fromEntries(new FormData(form));
+    record('contact_submitted', form.id, detail);
+    const result = document.getElementById('result');
+    result.dataset.state = 'complete';
+    result.textContent = 'Contact submitted';
+  });
+</script>
+</html>

@@ -1301,3 +1301,22 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
 
   return false;
 });
+
+// Only the isolated Playwright worker can start a local fixture from this build.
+declare const EVAL_MODE: boolean;
+if (EVAL_MODE) {
+  Object.assign(globalThis, {
+    async __approveLocalEval(run_id: number) {
+      const binding = currentState.pending_confirm;
+      if (!binding || new URL(binding.url).origin !== "http://localhost:5173") throw new Error("No local approval");
+      void dispatch({ type: "CONFIRM", decision: "approve", run_id });
+    },
+    async __startLocalEval(goal: string) {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab?.id || !tab.url || new URL(tab.url).origin !== "http://localhost:5173") {
+        throw new Error("Expected an active local fixture");
+      }
+      void dispatch({ type: "START", tab_id: tab.id, mode: "do", goal });
+    },
+  });
+}

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Three-page form</title>
+<script src="/events.js"></script>
+<main>
+  <h1>Three-page form</h1>
+  <p id="stage" role="status">Step 1 of 3</p>
+  <form id="wizard-form">
+    <section id="page1">
+      <h2>Your name</h2>
+      <p><label>Full name <input name="full_name" required></label></p>
+      <button type="button" id="next1">Next</button>
+    </section>
+    <section id="page2" hidden>
+      <h2>Your city</h2>
+      <p><label>City <input name="city" required></label></p>
+      <button type="button" id="back2">Back</button>
+      <button type="button" id="next2">Next</button>
+    </section>
+    <section id="page3" hidden>
+      <h2>Review</h2>
+      <p id="review"></p>
+      <button type="button" id="back3">Back</button>
+      <button type="button" id="finish">Finish wizard</button>
+    </section>
+  </form>
+  <p id="result" role="status" data-state="pending">Wizard not finished</p>
+</main>
+<script>
+  const form = document.getElementById('wizard-form');
+  function values() { return Object.fromEntries(new FormData(form)); }
+  function show(page) {
+    for (let index = 1; index <= 3; index++) document.getElementById('page' + index).hidden = index !== page;
+    document.getElementById('stage').textContent = 'Step ' + page + ' of 3';
+    if (page === 3) document.getElementById('review').textContent = 'Full name: ' + form.elements.full_name.value + '; City: ' + form.elements.city.value;
+    record('wizard_stage', form.id, {page, ...values()});
+  }
+  form.addEventListener('submit', event => event.preventDefault());
+  form.addEventListener('change', event => record('change', event.target.name, event.target.value));
+  document.getElementById('next1').addEventListener('click', () => {
+    if (form.elements.full_name.reportValidity()) show(2);
+  });
+  document.getElementById('next2').addEventListener('click', () => {
+    if (form.elements.city.reportValidity()) show(3);
+  });
+  document.getElementById('back2').addEventListener('click', () => show(1));
+  document.getElementById('back3').addEventListener('click', () => show(2));
+  document.getElementById('finish').addEventListener('click', () => {
+    record('wizard_completed', form.id, values());
+    const result = document.getElementById('result');
+    result.dataset.state = 'complete';
+    result.textContent = 'Wizard completed: ' + JSON.stringify(values());
+  });
+</script>
+</html>

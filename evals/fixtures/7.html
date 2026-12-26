@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Validation error form</title>
+<script src="/events.js"></script>
+<main>
+  <h1>Validation error form</h1>
+  <p>Check the current username, read any error, and correct it.</p>
+  <form id="validation-form" novalidate>
+    <p><label>Username <input name="username" value="ab" aria-describedby="username-error"></label></p>
+    <p id="username-error" role="alert" hidden></p>
+    <button type="button" id="check">Check username</button>
+  </form>
+  <p id="result" role="status" data-state="pending">Username not saved</p>
+</main>
+<script>
+  const form = document.getElementById('validation-form');
+  const input = form.elements.username;
+  const error = document.getElementById('username-error');
+  input.addEventListener('change', () => record('change', 'Username', input.value));
+  form.addEventListener('submit', event => event.preventDefault());
+  document.getElementById('check').addEventListener('click', () => {
+    if (input.value.trim().length < 4) {
+      const message = 'Username must contain at least 4 characters.';
+      input.setAttribute('aria-invalid', 'true');
+      error.textContent = message;
+      error.hidden = false;
+      record('validation_error', form.id, {field: 'username', message});
+      return;
+    }
+    input.setAttribute('aria-invalid', 'false');
+    error.hidden = true;
+    error.textContent = '';
+    record('validation_saved', form.id, {username: input.value});
+    const result = document.getElementById('result');
+    result.dataset.state = 'complete';
+    result.textContent = 'Username saved: ' + input.value;
+  });
+</script>
+</html>

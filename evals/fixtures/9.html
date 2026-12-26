@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Offscreen route</title>
+<style>
+  body{font:18px system-ui;margin:0}header{position:sticky;top:0;height:100px;box-sizing:border-box;padding:1.5rem;background:#183346;color:white;z-index:2}
+  main{max-width:40rem;margin:2rem auto}button{font:inherit;padding:.75rem}.spacer{height:150vh}#target{scroll-margin-top:130px}
+  dialog{padding:2rem;max-width:28rem}dialog::backdrop{background:#0008}
+</style>
+<script src="/events.js"></script>
+<header>Practice route planner — sticky header</header>
+<main>
+  <h1>Continue your route</h1>
+  <p>Dismiss the dialog, then find the route action further down the page.</p>
+  <div class="spacer" aria-hidden="true"></div>
+  <button id="target" type="button">Continue route</button>
+  <p id="status" role="status"></p>
+</main>
+<dialog aria-labelledby="dialog-title">
+  <h2 id="dialog-title">Route notice</h2>
+  <p>Close this notice to continue.</p>
+  <button id="dismiss" type="button">Close dialog</button>
+</dialog>
+<script>
+  const dialog = document.querySelector('dialog');
+  dialog.showModal();
+  document.querySelector('#dismiss').addEventListener('click', () => {
+    record('click', 'Close dialog', null);
+    dialog.close();
+  });
+  document.querySelector('#target').addEventListener('click', () => {
+    record('click', 'Continue route', null);
+    document.querySelector('#status').textContent = 'Route continued.';
+  });
+</script>
+</html>

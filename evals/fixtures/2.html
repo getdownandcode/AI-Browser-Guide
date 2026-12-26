@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Profile application</title>
+<style>body{font:18px system-ui;max-width:38rem;margin:3rem auto}label{display:block;margin:1rem 0}input{display:block;font:inherit;padding:.5rem;width:90%}</style>
+<script src="/events.js"></script>
+<main>
+  <h1>Profile application</h1>
+  <p>Fill your contact details. This practice page does not submit data.</p>
+  <label>Full name <input name="full_name" autocomplete="name"></label>
+  <label>Email <input name="email" type="email" autocomplete="email"></label>
+  <label>Phone <input name="phone" type="tel" autocomplete="tel"></label>
+</main>
+<script>
+  document.querySelectorAll('input').forEach(input => {
+    input.addEventListener('input', () => record('input', input.labels[0].textContent.trim(), input.value));
+  });
+</script>
+</html>

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Radios and checkboxes</title>
+<script src="/events.js"></script>
+<main>
+  <h1>Radios and checkboxes</h1>
+  <form id="choices-form">
+    <fieldset>
+      <legend>Contact method</legend>
+      <label><input type="radio" name="contact" value="email"> Email</label>
+      <label><input type="radio" name="contact" value="phone"> Phone</label>
+    </fieldset>
+    <fieldset>
+      <legend>Interests</legend>
+      <label><input type="checkbox" name="interests" value="news"> News</label>
+      <label><input type="checkbox" name="interests" value="events"> Events</label>
+      <label><input type="checkbox" name="interests" value="offers"> Offers</label>
+    </fieldset>
+    <button type="button" id="save">Save choices</button>
+  </form>
+  <p id="result" role="status" data-state="pending">No choices saved</p>
+</main>
+<script>
+  const form = document.getElementById('choices-form');
+  form.addEventListener('change', event => record('change', event.target.value, {checked: event.target.checked}));
+  document.getElementById('save').addEventListener('click', () => {
+    const data = new FormData(form);
+    const detail = {contact: data.get('contact'), interests: data.getAll('interests')};
+    record('choices_saved', form.id, detail);
+    const result = document.getElementById('result');
+    result.dataset.state = 'complete';
+    result.textContent = 'Choices saved: ' + JSON.stringify(detail);
+  });
+</script>
+</html>
