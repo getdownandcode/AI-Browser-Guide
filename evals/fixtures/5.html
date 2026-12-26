@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Custom ARIA dropdown</title>
+<script src="/events.js"></script>
+<main>
+  <h1>Custom ARIA dropdown</h1>
+  <form id="custom-form">
+    <button type="button" id="destination" aria-label="Destination" aria-haspopup="listbox" aria-expanded="false" aria-controls="destinations">Choose a destination</button>
+    <ul id="destinations" role="listbox" aria-label="Destinations" hidden>
+      <li role="option" tabindex="0" aria-selected="false" data-value="bengaluru">Bengaluru</li>
+      <li role="option" tabindex="0" aria-selected="false" data-value="mysuru">Mysuru</li>
+      <li role="option" tabindex="0" aria-selected="false" data-value="mangaluru">Mangaluru</li>
+    </ul>
+    <p>Selected destination: <output id="selection">None</output></p>
+    <button type="button" id="save">Save destination</button>
+  </form>
+  <p id="result" role="status" data-state="pending">No destination saved</p>
+</main>
+<script>
+  const trigger = document.getElementById('destination');
+  const list = document.getElementById('destinations');
+  let selected = '';
+  function setOpen(open) {
+    list.hidden = !open;
+    trigger.setAttribute('aria-expanded', String(open));
+  }
+  trigger.addEventListener('click', () => {
+    const open = trigger.getAttribute('aria-expanded') !== 'true';
+    setOpen(open);
+    record('click', 'Destination', {expanded: open});
+  });
+  for (const option of list.querySelectorAll('[role="option"]')) {
+    function choose() {
+      selected = option.dataset.value;
+      for (const item of list.children) item.setAttribute('aria-selected', String(item === option));
+      trigger.textContent = option.textContent;
+      document.getElementById('selection').textContent = option.textContent;
+      setOpen(false);
+      trigger.focus();
+      record('change', 'Destination', selected);
+    }
+    option.addEventListener('click', choose);
+    option.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        choose();
+      }
+    });
+  }
+  document.getElementById('save').addEventListener('click', () => {
+    if (!selected) return;
+    record('custom_saved', 'custom-form', {destination: selected});
+    const result = document.getElementById('result');
+    result.dataset.state = 'complete';
+    result.textContent = 'Destination saved: ' + trigger.textContent;
+  });
+</script>
+</html>

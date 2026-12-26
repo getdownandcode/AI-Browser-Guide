@@ -17,6 +17,8 @@ await build({
   },
   outdir,
   bundle: true,
+  minifySyntax: true,
+  define: { EVAL_MODE: JSON.stringify(process.env.EVAL_MODE === "1") },
   format: "iife",
   platform: "browser",
   target: "chrome120",

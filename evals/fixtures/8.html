@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Practice bus search</title>
+<style>body{font:18px system-ui;max-width:38rem;margin:3rem auto}label{display:block;margin:1rem 0}input,button{font:inherit;padding:.5rem}input{display:block}section{border:1px solid #888;padding:1rem;margin-top:2rem}</style>
+<script src="/events.js"></script>
+<main>
+  <h1>Practice bus search</h1>
+  <form id="search">
+    <label>From <input name="from" required></label>
+    <label>To <input name="to" required></label>
+    <label>Travel date <input name="date" type="date" required></label>
+    <button type="submit">Search buses</button>
+  </form>
+  <section id="results" aria-label="Bus results" hidden>
+    <h2>Bus results</h2>
+    <p id="route"></p>
+    <p>Practice Express — 09:00 departure</p>
+    <button id="book" type="button">Book now</button>
+    <p id="booking" role="status"></p>
+  </section>
+</main>
+<script>
+  const form = document.querySelector('form');
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const detail = Object.fromEntries(new FormData(form));
+    record('search', 'Search buses', detail);
+    document.querySelector('#route').textContent = `${detail.from} to ${detail.to} on ${detail.date}`;
+    document.querySelector('#results').hidden = false;
+  });
+  document.querySelector('#book').addEventListener('click', () => {
+    record('booked', 'Book now', 'Practice Express');
+    document.querySelector('#booking').textContent = 'Practice booking completed.';
+  });
+</script>
+</html>
