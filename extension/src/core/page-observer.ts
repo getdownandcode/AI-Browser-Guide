@@ -6,7 +6,7 @@
  * caps/extracts PageState per docs/architecture.md, and returns a fresh
  * Map<id, WeakRef<Element>> for every snapshot.
  */
-import type { PageElement, PageState, SensitiveKind } from "./messages";
+import type { Action, PageElement, PageState, SensitiveKind } from "./messages";
 
 export const MAX_PAGE_ELEMENTS = 150;
 export const MAX_LABEL_LENGTH = 80;
@@ -144,6 +144,27 @@ export function hashPageState(page: PageState, scrollX = 0, scrollY = 0): string
     page.text,
     scrollX, scrollY,
   ]);
+  return hashText(canonical);
+}
+
+/** Positions among otherwise identical controls survive snapshot ID changes. */
+export function hashAction(action: Action, page: PageState): string {
+  const target = page.elements.find((item) => item.id === action.element_id);
+  const identity = (item: PageElement) => [item.role, item.label, item.tag, item.input_type];
+  let index = 0;
+  if (target) {
+    for (const item of page.elements) {
+      if (item === target) break;
+      if (item.role === target.role && item.label === target.label &&
+          item.tag === target.tag && item.input_type === target.input_type) index++;
+    }
+  }
+  return hashText(JSON.stringify([
+    action.action, target && identity(target), index, action.value, action.direction, page.url,
+  ]));
+}
+
+function hashText(canonical: string): string {
   let hash = 0x811c9dc5;
   for (let index = 0; index < canonical.length; index += 1) {
     hash ^= canonical.charCodeAt(index);

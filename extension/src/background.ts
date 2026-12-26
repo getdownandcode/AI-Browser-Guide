@@ -21,7 +21,7 @@ import {
   validateMessageForRun,
 } from "./core/messages";
 import { isRestrictedUrl } from "./core/restricted-urls";
-import { hashPageState, stripUrlQueryAndFragment } from "./core/page-observer";
+import { hashAction, hashPageState, stripUrlQueryAndFragment } from "./core/page-observer";
 import { canReadTabDocument, isInitialBlankDocument, resolveFocusedTabId } from "./core/tab-lifecycle";
 import {
   INITIAL_TASK_SESSION,
@@ -209,6 +209,9 @@ async function runEffect(effect: TaskEffect, transitionRunId: RunId): Promise<vo
       return;
     case "SHOW_GUIDE":
       await handleShowGuideEffect(effect.run_id, effect.action, effect.amber_warning);
+      return;
+    case "ACT":
+      await executeAction(effect);
       return;
     case "VERIFY_CONFIRM":
       await verifyConfirmEffect(effect.tab_id, effect.binding);
@@ -807,7 +810,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   }
 
   const data = outcome.data as { step?: unknown; action?: unknown };
-  if (typeof data.step !== "number" || !isAction(data.action)) {
+  if (typeof data.step !== "number" || !Number.isSafeInteger(data.step) || data.step <= currentState.step || !isAction(data.action)) {
     await failRun(runId, "backend_error", "backend_error", "Backend /step returned an invalid payload.");
     return;
   }
@@ -850,6 +853,8 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     });
     return;
   }
+  await dispatch({ type: "MODEL_STEP", run_id: runId, step, action_key: hashAction(action, pageState), page_hash: pageHash });
+  if (isRunStale(runId)) return;
   if (action.action === "ask_user") {
     await dispatch({
       type: "ASK_USER",
@@ -905,9 +910,14 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     });
     return;
   }
-  activeGuide = mode === "guide"
-    ? { runId, tabId, snapshotId }
-    : null;
+  if (mode === "do") {
+    await dispatch({
+      type: "DO_STEP", run_id: runId, step, action, log_entry: logEntry,
+      message: withBanner(action.reason || "Performing step…"),
+    });
+    return;
+  }
+  activeGuide = { runId, tabId, snapshotId };
   await dispatch({
     type: "GUIDE_STEP",
     run_id: runId,
@@ -917,6 +927,32 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     message: withBanner(needsWarning ? AMBER_WARNING : action.reason ?? "") || null,
     log_entry: logEntry,
     page_hash: pageHash,
+  });
+}
+
+async function executeAction({ run_id: runId, action, binding }: Extract<TaskEffect, { type: "ACT" }>) {
+  const tabId = currentState.tab_id;
+  if (tabId === null || isRunStale(runId) || !await stepTabIsFocused(runId, tabId)) return;
+  if (isRunStale(runId) || currentState.pending_action !== action) return;
+  if (binding && !confirmFocusIsCurrent(confirmFocus, binding)) {
+    await dispatch({ type: "ACT_FINISHED", run_id: runId, success: false, error: "stale_snapshot", state_changed: false });
+    return;
+  }
+  const reply = await requestTab(tabId, {
+    type: "ACT", run_id: runId, snapshot_id: action.snapshot_id, action, resolved_value: action.value ?? null,
+  }, (raw) => {
+    const result = validateMessageForRun(raw, runId);
+    return result.ok && result.message.type === "ACTION_RESULT" ? result.message : null;
+  });
+  if (isRunStale(runId)) return;
+  // Never retry a mutation on a lost response. It may have navigated the tab.
+  if (!reply || reply === "timeout") {
+    await dispatch({ type: "CONTENT_SILENT", run_id: runId });
+    return;
+  }
+  await dispatch({
+    type: "ACT_FINISHED", run_id: runId, success: reply.success,
+    error: reply.error, state_changed: reply.state_changed,
   });
 }
 

@@ -25,6 +25,7 @@ export interface PendingStepResult {
   success: boolean;
   error: ErrorCode | null;
   page_hash: string | null;
+  state_changed?: boolean;
   user_reply: string | null;
 }
 
@@ -38,7 +39,7 @@ export function buildStepPayload(
       step: pending.step,
       success: pending.success,
       error: pending.error,
-      state_changed: pending.page_hash !== null && pending.page_hash !== pageHash,
+      state_changed: pending.state_changed ?? (pending.page_hash !== null && pending.page_hash !== pageHash),
     },
     user_reply: pending.user_reply,
   };
@@ -69,6 +70,9 @@ export interface TaskSessionState {
   approved_profile_origins: string[];
   last_error: string | null;
   reject_streak: number;
+  failure_streak: number;
+  last_pair: string | null;
+  repeat_count: number;
 }
 
 export type TaskEffect =
@@ -80,6 +84,7 @@ export type TaskEffect =
   | { type: "CREATE_TASK"; run_id: number; goal: string; mode: Mode }
   | { type: "REQUEST_STEP"; run_id: number; mode: Mode }
   | { type: "SHOW_GUIDE"; run_id: number; action: Action; amber_warning: boolean }
+  | { type: "ACT"; run_id: number; action: Action; binding?: ConfirmBinding }
   | { type: "VERIFY_CONFIRM"; tab_id: number; binding: ConfirmBinding }
   | {
       type: "END_TASK";
@@ -106,6 +111,9 @@ export type TaskEvent =
       last_error?: string | null;
       page_hash?: string | null;
     }
+  | { type: "MODEL_STEP"; run_id: number; step: number; action_key: string; page_hash: string }
+  | { type: "DO_STEP"; run_id: number; step: number; action: Action; log_entry: string; message: string | null }
+  | { type: "ACT_FINISHED"; run_id: number; success: boolean; error: ErrorCode | null; state_changed: boolean }
   | { type: "GUIDE_OCCLUDED"; run_id: number }
   | {
       type: "ASK_USER";
@@ -183,6 +191,7 @@ export const INITIAL_TASK_SESSION: TaskSessionState = {
   approved_profile_origins: [],
   last_error: null,
   reject_streak: 0,
+  failure_streak: 0, last_pair: null, repeat_count: 0,
 };
 
 function isActiveStatus(status: TaskStatus): boolean {
@@ -226,6 +235,20 @@ function createOrRead(
     : [{ type: "REQUEST_STEP", run_id: runId, mode: state.mode }];
 }
 
+function beginAction(state: TaskSessionState, action: Action, binding?: ConfirmBinding): ReduceResult {
+  return {
+    nextState: {
+      ...state, status: "running", reason: null, amber_warning: false,
+      pending_action: action, pending_confirm: null, pending_page_hash: null,
+      reject_streak: 0, last_error: null, message: binding ? "Approved. Performing step…" : state.message,
+    },
+    effects: [
+      { type: "PERSIST" }, { type: "EMIT_STATE" },
+      { type: "ACT", run_id: state.run_id, action, binding },
+    ],
+  };
+}
+
 function discardConfirm(state: TaskSessionState, waitForFocus = false): ReduceResult {
   const runId = state.run_id + 1;
   const message = waitForFocus
@@ -258,7 +281,43 @@ function discardConfirm(state: TaskSessionState, waitForFocus = false): ReduceRe
 
 /** Pure state transition function matching docs/behavior.md. */
 export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceResult {
+  const result = transition(state, event);
+  const next = result.nextState;
+  const pending = next.pending_result;
+  if (pending && pending !== state.pending_result && pending.error !== "user_rejected") {
+    next.failure_streak = pending.success ? 0 : state.failure_streak + 1;
+    if (next.failure_streak >= 3) return limitReached(next, "repeated_failure");
+  }
+  // A terminal transition clears the pending result. Send it exactly once.
+  if (state.pending_result) {
+    for (const effect of result.effects) {
+      if (effect.type === "END_TASK" && effect.task_id === state.task_id) {
+        effect.previous = buildStepPayload(state.pending_result, state.pending_result.page_hash ?? "").previous;
+      }
+    }
+  }
+  return result;
+}
+
+function limitReached(state: TaskSessionState, error: "repeated_failure" | "step_limit"): ReduceResult {
+  const message = error === "step_limit" ? "Stopped at the 25-step limit." : "Stopped after repeated steps or failures.";
+  return reduceTask({ ...state, status: "running" }, {
+    type: "FAIL", run_id: state.run_id, error, failure_reason: error, message, log_entry: message,
+  });
+}
+
+function transition(state: TaskSessionState, event: TaskEvent): ReduceResult {
   switch (event.type) {
+    case "MODEL_STEP": {
+      if (state.status !== "running" || state.run_id !== event.run_id || event.step <= state.step) return noop(state);
+      const pair = event.action_key + ":" + event.page_hash;
+      const repeats = state.last_pair === pair ? state.repeat_count + 1 : 1;
+      const next = { ...state, step: event.step, last_pair: pair, repeat_count: repeats };
+      if (event.step >= 25) return limitReached(next, "step_limit");
+      if (repeats >= 3) return limitReached(next, "repeated_failure");
+      return { nextState: next, effects: [{ type: "PERSIST" }] };
+    }
+
     case "START": {
       const nextRunId = state.run_id + 1;
       const nextState: TaskSessionState = {
@@ -585,18 +644,37 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           !sameConfirmBinding(state.pending_confirm, event.binding)) return noop(state);
       if (!event.tab_active) return discardConfirm(state, true);
       if (!event.valid || !state.pending_action) return discardConfirm(state);
-      // Ticket 15 validates the exact target but never acts. Future Do-mode code
-      // must repeat the live check immediately before any DOM mutation.
+      return beginAction(state, state.pending_action, event.binding);
+    }
+
+    case "DO_STEP": {
+      if (state.status !== "running" || event.run_id !== state.run_id || state.pending_action) return noop(state);
+      return beginAction({
+        ...state, step: event.step, message: event.message,
+        ui_log: appendLog(state.ui_log, event.log_entry),
+      }, event.action);
+    }
+
+    case "ACT_FINISHED": {
+      if (event.run_id !== state.run_id || state.status !== "running" || !state.pending_action) return noop(state);
+      const runId = state.run_id + 1;
+      const blocked = event.error === "blocked_by_safety";
+      const pending = {
+        step: state.step, success: event.success, error: event.error,
+        state_changed: event.state_changed, page_hash: null, user_reply: null,
+      };
       return {
         nextState: {
-          ...state,
-          reason: "guide_action",
-          pending_confirm: null,
-          reject_streak: 0,
-          last_error: null,
-          message: "Target verified. This version won’t act on your behalf. Complete the step on the page.",
+          ...state, run_id: runId, pending_action: null, pending_result: pending,
+          status: blocked ? "waiting_user" : "running", reason: blocked ? "safety" : null,
+          request_id: null, last_error: event.error, amber_warning: blocked,
+          message: blocked ? "The page changed. Check this step yourself, then press Continue." : "Reading page…",
         },
-        effects: [{ type: "PERSIST" }, { type: "EMIT_STATE" }],
+        effects: [
+          { type: "CLEAR_CURSOR", tab_id: state.tab_id, run_id: state.run_id },
+          { type: "PERSIST" }, { type: "EMIT_STATE" },
+          ...(blocked ? [] : createOrRead(state, runId)),
+        ],
       };
     }
 
@@ -743,6 +821,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           nextState: {
             ...state,
             waiting_for_tab_focus: true,
+            pending_action: null,
             request_id: null,
             run_id: nextRunId,
             message: "Waiting for the task tab to become active…",
@@ -941,7 +1020,7 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
       // If a snapshot is already with the model, replace that stale request.
       const replan = state.status === "waiting_user"
         ? state.reason === "guide_action"
-        : state.request_id !== null;
+        : state.request_id !== null || state.pending_action !== null;
       if (!replan) return noop(state);
 
       const runId = state.run_id + 1;
@@ -1056,9 +1135,6 @@ export function reduceTask(state: TaskSessionState, event: TaskEvent): ReduceRes
           task_id: state.task_id,
           status: "stopped",
           failure_reason: null,
-          ...(state.pending_result ? {
-            previous: buildStepPayload(state.pending_result, state.pending_result.page_hash ?? "").previous,
-          } : {}),
         });
       }
       effects.push({ type: "PERSIST" }, { type: "EMIT_STATE" });
