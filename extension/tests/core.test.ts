@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { ACTION_FAILED, FIELD_VERIFIED, TARGET_CHANGED, progressItems, runtimeProgressEntry, shouldSendOnEnter, taskPresentation } from "../src/core/task-presentation.ts";
 import assert from "node:assert/strict";
 import { PROFILE_KEYS, normalizeProfile, profileKeys, profilePermissions, resolveProfileValue } from "../src/core/profile.ts";
 import { isRestrictedUrl } from "../src/core/restricted-urls.ts";
@@ -2944,4 +2945,58 @@ test("profile checks strip values and grants are scoped to exact origin and key"
   assert.deepEqual(reduceTask(active, { ...outcome, success: false }).nextState.approved_profile_origins, []);
   assert.deepEqual(reduceTask(granted, { type: "START", goal: "Next", tab_id: 3, mode: "do" })
     .nextState.approved_profile_origins, [grant]);
+});
+
+// Ticket 31: presentation consumes runtime evidence, never model assertions.
+test("prompt composer submits Enter, preserves Shift+Enter and IME composition", () => {
+  assert.equal(shouldSendOnEnter("Enter", false, false), true);
+  assert.equal(shouldSendOnEnter("Enter", true, false), false);
+  assert.equal(shouldSendOnEnter("Enter", false, true), false);
+  assert.equal(shouldSendOnEnter("a", false, false), false);
+});
+
+test("progress accepts fixed runtime field checks and never click or model success", () => {
+  assert.equal(runtimeProgressEntry("type", true, null), FIELD_VERIFIED);
+  assert.equal(runtimeProgressEntry("select", true, null), FIELD_VERIFIED);
+  assert.equal(runtimeProgressEntry("click", true, null), null);
+  assert.equal(runtimeProgressEntry("scroll", true, null), null);
+  assert.equal(runtimeProgressEntry("type", false, "value_rejected"), ACTION_FAILED);
+  assert.equal(runtimeProgressEntry("type", true, "stale_snapshot"), ACTION_FAILED);
+  assert.deepEqual(progressItems([
+    "Step 1: done — Booking verified ✓", "Step 2: type — " + FIELD_VERIFIED,
+    "Started: " + FIELD_VERIFIED, "Field value verified", "✓ Submitted", "Replied",
+  ]), []);
+  assert.deepEqual(progressItems([FIELD_VERIFIED, "Confirmation rejected", ACTION_FAILED]).map((item) => item.kind), ["verified", "cancelled", "failed"]);
+});
+
+test("model done stays unverified and failure help exposes no diagnostic payload", () => {
+  const state = { status: "done" as const, reason: null, pause_reason: null, pending_confirm: null, last_error: null };
+  assert.equal(taskPresentation(state).kind, "review");
+  assert.match(taskPresentation(state).detail, /not been independently verified/);
+  assert.equal(taskPresentation({ ...state, status: "stopped" }).kind, "cancelled");
+  const failed = taskPresentation({ ...state, status: "failed", last_error: "secret@example.com" });
+  assert.equal(failed.kind, "failed");
+  assert.equal(progressItems([TARGET_CHANGED])[0]?.kind, "cancelled");
+  assert.doesNotMatch(failed.detail, /secret@example.com/);
+  assert.match(failed.detail, /earlier action may have taken effect/);
+  assert.equal(taskPresentation({ ...state, status: "waiting_user", reason: "safety", pending_confirm: {} }).title, "Your approval is needed");
+});
+
+test("runtime verification is emitted only for current executing field action and reset for new task", () => {
+  const action: Action = {
+    snapshot_id: "s31", action: "type", element_id: 1, value: "private value",
+    reason: "Field", risk: "low", risk_reasons: [], expected: "", clear_first: true,
+    press_enter: false, direction: null, message: null,
+  };
+  const state: TaskSessionState = {
+    ...INITIAL_TASK_SESSION, status: "running", run_id: 31, step: 2, pending_action: action,
+  };
+  const result = reduceTask(state, { type: "ACT_FINISHED", run_id: 31, success: true, error: null, state_changed: false });
+  assert.deepEqual(progressItems(result.nextState.ui_log).map((item) => item.kind), ["verified"]);
+  assert.doesNotMatch(JSON.stringify(result.nextState.ui_log), /private value/);
+  assert.deepEqual(progressItems(reduceTask(state, { type: "ACT_FINISHED", run_id: 30, success: true, error: null, state_changed: true }).nextState.ui_log), []);
+  assert.deepEqual(progressItems(reduceTask({ ...state, pending_action: { ...action, action: "click" } }, { type: "ACT_FINISHED", run_id: 31, success: true, error: null, state_changed: true }).nextState.ui_log), []);
+  const stopped = reduceTask(result.nextState, { type: "STOP" }).nextState;
+  const fresh = reduceTask(stopped, { type: "START", goal: "new task", mode: "guide", tab_id: 1 }).nextState;
+  assert.deepEqual(progressItems(fresh.ui_log), []);
 });

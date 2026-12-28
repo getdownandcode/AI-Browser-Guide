@@ -1,324 +1,357 @@
 import { useEffect, useRef, useState } from "react";
-import { MeadowRiseBackdrop } from "../components/ui/meadow-rise-backdrop";
 import { ProfileEditor } from "./ProfileEditor";
-import type {
-  ConfirmBinding,
-  ConfirmDecision,
-  Mode,
-  ObserveDebugResult,
-  PanelToWorkerMessage,
-  PingResult,
-  TaskStatus,
-  WorkerToPanelMessage,
-} from "../core/messages";
-import {
-  MAX_TEXT_LENGTH,
-  isTrustedExtensionSender,
-  validateMessage,
-  validateMessageForRun,
-} from "../core/messages";
+import type { ConfirmDecision, Mode, PanelToWorkerMessage, WorkerToPanelMessage } from "../core/messages";
+import { MAX_TEXT_LENGTH, isTrustedExtensionSender, validateMessage } from "../core/messages";
+import { progressItems, shouldSendOnEnter, taskPresentation } from "../core/task-presentation";
 
-type PanelPingStatus = PingResult | "worker_error";
-type PanelObserveStatus = ObserveDebugResult | "worker_error";
-
-interface ObserveOutcome {
-  result: PanelObserveStatus;
-  count: number;
-  omitted_count: number;
-}
-
-interface TaskSnapshot {
-  run_id: number;
-  status: TaskStatus;
-  reason: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>["reason"];
-  guide_warning: boolean;
-  message: string | null;
-  pending_confirm: ConfirmBinding | null;
-  ui_log: string[];
-  last_error: string | null;
-}
-
+type TaskSnapshot = Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>;
 const INITIAL_TASK: TaskSnapshot = {
-  run_id: 0,
-  status: "idle",
-  reason: null,
-  guide_warning: false,
-  message: null,
-  pending_confirm: null,
-  ui_log: [],
-  last_error: null,
+  type: "STATE_UPDATED", run_id: 0, status: "idle", reason: null,
+  pause_reason: null, amber_warning: false, message: null,
+  pending_confirm: null, ui_log: [], last_error: null,
 };
-
-function toTaskSnapshot(
-  msg: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>,
-): TaskSnapshot {
-  return {
-    run_id: msg.run_id,
-    status: msg.status,
-    reason: msg.reason,
-    guide_warning: msg.reason === "guide_action" && msg.amber_warning,
-    message: msg.message,
-    pending_confirm: msg.pending_confirm,
-    ui_log: msg.ui_log,
-    last_error: msg.last_error,
-  };
-}
-
 const MODES: ReadonlyArray<{ value: Mode; label: string }> = [
-  { value: "guide", label: "Guide" },
-  { value: "do", label: "Do" },
+  { value: "guide", label: "Guide" }, { value: "do", label: "Do" },
 ];
 
-const MODE_DESCRIPTIONS: Record<Mode, string> = {
-  guide: "Points at each step.",
-  do: "Acts on the page for you.",
-};
-
-const PING_RESULT_HINTS: Record<PanelPingStatus, string> = {
-  connected: "",
-  unsupported_page: "",
-  injection_failed: " — reload this tab and try again.",
-  worker_error: " — reload the extension and try again.",
-};
-
-const OBSERVE_RESULT_HINTS: Record<Exclude<PanelObserveStatus, "connected">, string> = {
-  unsupported_page: " — open a normal http(s) page first.",
-  injection_failed: " — reload this tab and try again.",
-  observe_failed: " — reload this tab and try again.",
-  worker_error: " — reload the extension and try again.",
-};
-
-let panelRunSequence = 0;
-
-function nextRunId(): number {
-  panelRunSequence += 1;
-  return panelRunSequence;
-}
-
-async function sendPanelMessage<R extends WorkerToPanelMessage["type"]>(
-  request: PanelToWorkerMessage,
-  responseType: R,
-): Promise<Extract<WorkerToPanelMessage, { type: R }> | null> {
+async function sendTaskCommand(request: PanelToWorkerMessage): Promise<TaskSnapshot | null> {
   try {
-    const response: unknown = await chrome.runtime.sendMessage(request);
-    const result = validateMessageForRun(response, request.run_id);
-    if (result.ok && result.message.type === responseType) {
-      return result.message as Extract<WorkerToPanelMessage, { type: R }>;
-    }
-    return null;
-  } catch (error) {
-    console.error(`${request.type} request failed:`, error);
-    return null;
-  }
-}
-
-async function sendTaskCommand(
-  request: PanelToWorkerMessage,
-): Promise<Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }> | null> {
-  try {
-    // The service worker owns and advances task run_id, so validate shape rather than echoing request.run_id.
+    // The worker advances run_id. It owns action and confirmation authority.
     const response: unknown = await chrome.runtime.sendMessage(request);
     const result = validateMessage(response);
-    if (result.ok && result.message.type === "STATE_UPDATED") {
-      return result.message;
-    }
-    return null;
-  } catch (error) {
-    console.error(`${request.type} request failed:`, error);
+    return result.ok && result.message.type === "STATE_UPDATED" ? result.message : null;
+  } catch {
     return null;
   }
 }
 
-/**
- * Side panel shell. Holds local form state until the task controller is wired
- * in later tickets. The connection check is temporary for Ticket 03.
- */
+function CursorMark() {
+  return <svg viewBox="0 0 28 28" fill="none" aria-hidden="true"><path d="m6 4 17 11-9 2-4 8L6 4Z" fill="currentColor" /><path d="m14 17 6 7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>;
+}
+
 export function App() {
-  const skyRef = useRef<HTMLElement | null>(null);
   const [goal, setGoal] = useState("");
+  const [currentGoal, setCurrentGoal] = useState("");
   const [mode, setMode] = useState<Mode>("guide");
-  const [pingResult, setPingResult] = useState<PanelPingStatus | null>(null);
-  const [pinging, setPinging] = useState(false);
-  const [observeOutcome, setObserveOutcome] = useState<ObserveOutcome | null>(null);
-  const [observing, setObserving] = useState(false);
-  const [taskState, setTaskState] = useState<TaskSnapshot>(INITIAL_TASK);
+  const [task, setTask] = useState<TaskSnapshot>(INITIAL_TASK);
   const [starting, setStarting] = useState(false);
   const [confirmingRun, setConfirmingRun] = useState<number | null>(null);
   const [replyText, setReplyText] = useState("");
+  const [notice, setNotice] = useState("");
+  const [checkingResult, setCheckingResult] = useState(false);
+  const goalRef = useRef<HTMLTextAreaElement>(null);
+  const endRef = useRef<HTMLDivElement>(null);
 
-  const applyStateUpdate = (
-    msg: Extract<WorkerToPanelMessage, { type: "STATE_UPDATED" }>,
-  ) => {
-    setTaskState((prev) => (msg.run_id >= prev.run_id ? toTaskSnapshot(msg) : prev));
+  const applyStateUpdate = (msg: TaskSnapshot) => {
+    setTask((previous) => msg.run_id >= previous.run_id ? msg : previous);
+    setNotice("");
   };
-
-  useEffect(() => setReplyText(""), [taskState.run_id, taskState.reason]);
+  const active = ["running", "waiting_user", "paused"].includes(task.status);
+  const waiting = task.status === "waiting_user";
+  const approval = waiting && task.pending_confirm !== null;
+  const presentation = taskPresentation(task);
+  const progress = progressItems(task.ui_log);
+  const hasConversation = task.status !== "idle";
 
   useEffect(() => {
     const onMessage = (message: unknown, sender: chrome.runtime.MessageSender) => {
       if (!isTrustedExtensionSender(sender, chrome.runtime.id)) return;
-      const validated = validateMessage(message);
-      if (validated.ok && validated.message.type === "STATE_UPDATED") {
-        applyStateUpdate(validated.message);
-      }
+      const result = validateMessage(message);
+      if (result.ok && result.message.type === "STATE_UPDATED") applyStateUpdate(result.message);
     };
     chrome.runtime.onMessage.addListener(onMessage);
     void sendTaskCommand({ type: "GET_STATE", run_id: 0 }).then((saved) => {
       if (saved) applyStateUpdate(saved);
+      else setNotice("Could not connect to the extension. Reopen the panel to try again.");
     });
     return () => chrome.runtime.onMessage.removeListener(onMessage);
   }, []);
 
-  const isActive =
-    taskState.status === "running" ||
-    taskState.status === "waiting_user" ||
-    taskState.status === "paused";
-  const waitingForUser = taskState.status === "waiting_user";
-  const isSafetyStop = waitingForUser && taskState.reason === "safety";
-  const isAmberWarning = waitingForUser && taskState.guide_warning;
-  const panelTone = isSafetyStop ? "amber-safety" : isAmberWarning ? "amber-warning" : mode;
-
-  // Reopening the panel must reflect the worker's active mode, including paused tasks.
+  // Restore the user's goal and mode without copying profile values into history.
   useEffect(() => {
-    if (!isActive) return;
     let live = true;
     const restore = (state: unknown) => {
-      if (!live || !state || typeof state !== "object" || !("mode" in state)) return;
-      if (state.mode === "guide" || state.mode === "do") setMode(state.mode);
+      if (!live || !state || typeof state !== "object") return;
+      const activeState = "status" in state &&
+        ["running", "waiting_user", "paused"].includes(String(state.status));
+      if (activeState && "mode" in state && (state.mode === "guide" || state.mode === "do")) {
+        setMode(state.mode);
+      }
+      if ("goal" in state && typeof state.goal === "string") setCurrentGoal(state.goal);
     };
-    const changed = (changes: Record<string, chrome.storage.StorageChange>) =>
-      restore(changes.task_session_state?.newValue);
+    const changed = (changes: Record<string, chrome.storage.StorageChange>) => restore(changes.task_session_state?.newValue);
     chrome.storage.session.onChanged.addListener(changed);
-    void chrome.storage.session.get("task_session_state").then((data) => restore(data.task_session_state));
-    return () => {
-      live = false;
-      chrome.storage.session.onChanged.removeListener(changed);
-    };
-  }, [isActive]);
+    void chrome.storage.session.get("task_session_state").then((data) => restore(data.task_session_state)).catch(() => {});
+    return () => { live = false; chrome.storage.session.onChanged.removeListener(changed); };
+  }, []);
 
-  async function sendControl(
-    message: Extract<PanelToWorkerMessage, { type: "PAUSE" | "RESUME" | "STOP" | "CONTINUE" | "USER_REPLY" }>,
-  ) {
+  useEffect(() => { setReplyText(""); setCheckingResult(false); }, [task.run_id, task.reason]);
+  useEffect(() => {
+    // Keep new instructions in view without moving keyboard focus.
+    if (hasConversation) endRef.current?.scrollIntoView({ block: "nearest" });
+  }, [hasConversation, task.status, task.message, progress.length]);
+
+  async function control(message: PanelToWorkerMessage) {
     const response = await sendTaskCommand(message);
     if (response) applyStateUpdate(response);
-  }
-
-  async function confirmTarget(decision: ConfirmDecision) {
-    const runId = taskState.run_id;
-    if (!taskState.pending_confirm || confirmingRun === runId) return;
-    setConfirmingRun(runId);
-    try {
-      const response = await sendTaskCommand({ type: "CONFIRM", run_id: runId, decision });
-      if (response) applyStateUpdate(response);
-    } finally {
-      setConfirmingRun((running) => running === runId ? null : running);
-    }
-  }
-
-  function changeMode(nextMode: Mode) {
-    setMode(nextMode);
-    if (isActive) {
-      void sendTaskCommand({
-        type: "SET_MODE",
-        run_id: taskState.run_id,
-        mode: nextMode,
-      }).then((updated) => {
-        if (updated) applyStateUpdate(updated);
-      });
-    }
+    else setNotice("The extension did not respond. Check the page before trying again. The action may have taken effect.");
   }
 
   async function startTask() {
     const trimmed = goal.trim();
-    if (!trimmed) return;
+    if (!trimmed || active || starting) return;
     setStarting(true);
-    try {
-      const response = await sendTaskCommand({
-        type: "START_TASK",
-        run_id: taskState.run_id,
-        goal: trimmed,
-        mode,
-      });
-      if (response) {
-        applyStateUpdate(response);
-      } else {
-        setTaskState((prev) => ({
-          ...prev,
-          status: "failed",
-          message: "Could not reach extension service worker.",
-          ui_log: ["Could not reach extension service worker."],
-          last_error: "worker_error",
-        }));
-      }
-    } finally {
-      setStarting(false);
+    setCheckingResult(false);
+    const response = await sendTaskCommand({ type: "START_TASK", run_id: task.run_id, goal: trimmed, mode });
+    if (response) {
+      setCurrentGoal(trimmed);
+      setGoal("");
+      applyStateUpdate(response);
+    } else {
+      setNotice("The extension did not respond. Reopen the panel to check whether your task started before sending it again.");
     }
+    setStarting(false);
   }
 
-  async function pingActiveTab() {
-    setPinging(true);
-    try {
-      const response = await sendPanelMessage(
-        { type: "TEST_PING_ACTIVE_TAB", run_id: nextRunId() },
-        "TEST_PING_RESULT",
-      );
-      setPingResult(response ? response.result : "worker_error");
-    } finally {
-      setPinging(false);
-    }
+  async function confirmTarget(decision: ConfirmDecision) {
+    const runId = task.run_id;
+    if (!approval || confirmingRun === runId) return;
+    setConfirmingRun(runId);
+    try { await control({ type: "CONFIRM", run_id: runId, decision }); }
+    finally { setConfirmingRun((running) => running === runId ? null : running); }
   }
 
-  async function debugReadPage() {
-    setObserving(true);
+  function changeMode(nextMode: Mode) {
+    setMode(nextMode);
+    if (active) void control({ type: "SET_MODE", run_id: task.run_id, mode: nextMode });
+  }
+
+  async function checkResult() {
+    setCheckingResult(true);
+    // Focus the existing page for human review. Never replay a browser action.
     try {
-      const response = await sendPanelMessage(
-        { type: "TEST_OBSERVE_ACTIVE_TAB", run_id: nextRunId() },
-        "TEST_OBSERVE_RESULT",
-      );
-      if (response) {
-        const { result: status, count, omitted_count } = response;
-        setObserveOutcome({ result: status, count, omitted_count });
-        if (status === "connected") {
-          console.log(
-            `[AI Browser Guide] Debug observe: ${count} listed elements (${omitted_count} omitted).`,
-          );
-        } else {
-          console.warn(`[AI Browser Guide] Debug observe failed: ${status}`);
-        }
-      } else {
-        setObserveOutcome({ result: "worker_error", count: 0, omitted_count: 0 });
+      const stored = await chrome.storage.session.get("task_session_state");
+      const state: unknown = stored.task_session_state;
+      if (state && typeof state === "object" && "run_id" in state &&
+          state.run_id === task.run_id && "tab_id" in state &&
+          typeof state.tab_id === "number" && Number.isInteger(state.tab_id)) {
+        await chrome.tabs.update(state.tab_id, { active: true });
       }
-    } finally {
-      setObserving(false);
+    } catch {
+      setNotice("Open the task page to check its result. Do not submit again until you know whether it completed.");
     }
   }
 
   return (
-    <main className="panel">
-      <MeadowRiseBackdrop horizonRef={skyRef} />
+    <main className="panel" data-mode={mode}>
+      <header className="panel-header">
+        <div className="brand">
+          <span className="brand-mark"><CursorMark /></span>
+          <span>Browser Guide</span>
+        </div>
+        {active && (
+          <div className="task-controls">
+            <button
+              className="quiet-button"
+              type="button"
+              onClick={() => void control({
+                type: task.status === "paused" ? "RESUME" : "PAUSE",
+                run_id: task.run_id,
+              })}
+            >
+              {task.status === "paused" ? "Resume" : "Pause"}
+            </button>
+            <button
+              className="quiet-button stop-button"
+              type="button"
+              onClick={() => void control({ type: "STOP", run_id: task.run_id })}
+            >Stop</button>
+          </div>
+        )}
+      </header>
 
-      <section ref={skyRef} className="sky-zone">
-        <h1 className="prompt-heading">
-          <span className="prompt-heading__line">What should</span>{" "}
-          <span className="prompt-heading__line">I do?</span>
-        </h1>
-        <label className="sr-only" htmlFor="goal">
-          Goal
-        </label>
-        <textarea
-          id="goal"
-          className="goal-input"
-          rows={3}
-          maxLength={MAX_TEXT_LENGTH}
-          value={goal}
-          onChange={(event) => setGoal(event.target.value)}
-          placeholder="e.g. Fill this application form with my details"
-        />
-      </section>
+      <div className="conversation" aria-label="Task conversation">
+        {!hasConversation && (
+          <section className="welcome">
+            <span className="welcome-cursor"><CursorMark /></span>
+            <h1>A little help<br />on this page.</h1>
+            <p>Tell me what you want to do.<br />We’ll take it one step at a time.</p>
+            <div className="example-prompts" aria-label="Example goals">
+              {[
+                "Help me fill this form",
+                "Find a ticket for my trip",
+                "How do I change my settings?",
+              ].map((example) => (
+                <button
+                  type="button"
+                  key={example}
+                  onClick={() => { setGoal(example); goalRef.current?.focus(); }}
+                >
+                  {example}<span aria-hidden="true">↗</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+        {hasConversation && (
+          <>
+            {currentGoal && (
+              <div className="user-message">
+                <span className="message-author">Your goal</span>
+                <p>{currentGoal}</p>
+              </div>
+            )}
+            {progress.length > 0 && (
+              <ol className="progress-history" aria-label="Observed progress">
+                {progress.map((item) => (
+                  <li key={item.key} className="progress-item" data-kind={item.kind}>
+                    <span className="progress-symbol" aria-hidden="true">
+                      {item.kind === "verified" ? "✓" : item.kind === "cancelled" ? "−" : "!"}
+                    </span>
+                    <h2>{item.title}</h2>
+                  </li>
+                ))}
+              </ol>
+            )}
+            {progress.some((item) => item.kind === "verified") && (
+              <p className="verification-note">
+                Field checks only confirm what appeared in the field.
+              </p>
+            )}
+            <section
+              className="task-card"
+              data-kind={presentation.kind}
+              aria-labelledby="task-card-title"
+            >
+              <div className="task-card-heading">
+                <span
+                  className={`state-symbol ${presentation.kind === "working" ? "is-working" : ""}`}
+                  aria-hidden="true"
+                >
+                  {presentation.kind === "working" ? "" :
+                    presentation.kind === "waiting" ? "↗" :
+                    presentation.kind === "failed" ? "!" :
+                    presentation.kind === "cancelled" ? "−" : "○"}
+                </span>
+                <h2 id="task-card-title">{presentation.title}</h2>
+              </div>
+              <p className="task-card-detail">{presentation.detail}</p>
+              {/* Only the current instruction is shown, never retained in history. */}
+              {waiting && task.message && (
+                <div className={approval ? "approval-disclosure" : "next-instruction"}>
+                  {approval && <h3>Review the exact action</h3>}
+                  {task.amber_warning && !approval && (
+                    <strong className="safety-label">Check before continuing</strong>
+                  )}
+                  <p>{task.message}</p>
+                </div>
+              )}
+              {approval && (
+                <div className="card-actions" role="group" aria-label="Confirm this action">
+                  <button
+                    type="button"
+                    className="primary-button approve-button"
+                    onClick={() => void confirmTarget("approve")}
+                    disabled={confirmingRun === task.run_id}
+                  >Approve</button>
+                  <button
+                    type="button"
+                    className="control-button"
+                    onClick={() => void confirmTarget("reject")}
+                    disabled={confirmingRun === task.run_id}
+                  >Cancel action</button>
+                </div>
+              )}
+              {waiting && !approval && (
+                <div className="reply-block">
+                  {task.reason === "question" && (
+                    <form onSubmit={(event) => {
+                      event.preventDefault();
+                      if (replyText.trim()) void control({
+                        type: "USER_REPLY", run_id: task.run_id, text: replyText.trim(),
+                      });
+                    }}>
+                      <label htmlFor="reply">Your reply</label>
+                      <textarea
+                        id="reply"
+                        className="reply-input"
+                        rows={2}
+                        maxLength={MAX_TEXT_LENGTH}
+                        value={replyText}
+                        placeholder="Type your reply…"
+                        onChange={(event) => setReplyText(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (shouldSendOnEnter(event.key, event.shiftKey, event.nativeEvent.isComposing)) {
+                            event.preventDefault();
+                            event.currentTarget.form?.requestSubmit();
+                          }
+                        }}
+                      />
+                      <button type="submit" className="primary-button" disabled={!replyText.trim()}>
+                        Reply
+                      </button>
+                    </form>
+                  )}
+                  <button
+                    type="button"
+                    className="control-button continue-button"
+                    onClick={() => void control({ type: "CONTINUE", run_id: task.run_id })}
+                  >Continue</button>
+                </div>
+              )}
+              {task.status === "done" && (
+                <>
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => void checkResult()}
+                  >Check the result</button>
+                  {checkingResult && (
+                    <p className="result-help">
+                      Look for a receipt, confirmation number, or the expected result on the page.
+                      If it is unclear, check with the site before submitting again.
+                    </p>
+                  )}
+                </>
+              )}
+            </section>
+            <div ref={endRef} />
+          </>
+        )}
+      </div>
 
-      <section className="forest-zone">
-        <div className="mode-block" data-mode={mode}>
-          <div className="mode-actions">
+      <footer className="composer-zone">
+        <p className="current-status" role="status" aria-live="polite" aria-atomic="true">
+          <span
+            className={`status-dot ${active && task.status === "running" ? "is-working" : ""}`}
+            aria-hidden="true"
+          />
+          {notice || (starting ? "Starting your task…" : presentation.title)}
+        </p>
+        <form className="goal-composer" onSubmit={(event) => {
+          event.preventDefault();
+          void startTask();
+        }}>
+          <label htmlFor="goal" className="sr-only">What would you like to do?</label>
+          <textarea
+            ref={goalRef}
+            id="goal"
+            className="goal-input"
+            rows={3}
+            maxLength={MAX_TEXT_LENGTH}
+            value={goal}
+            disabled={active || starting}
+            onChange={(event) => setGoal(event.target.value)}
+            placeholder={active ? "Your task is in progress…" :
+              hasConversation ? "What would you like to do next?" : "What would you like to do?"}
+            onKeyDown={(event) => {
+              if (shouldSendOnEnter(event.key, event.shiftKey, event.nativeEvent.isComposing)) {
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }
+            }}
+          />
+          <div className="composer-toolbar">
             <div className="segmented" role="group" aria-label="Mode">
               {MODES.map((option) => (
                 <button
@@ -327,203 +360,25 @@ export function App() {
                   className={mode === option.value ? "segment active" : "segment"}
                   aria-pressed={mode === option.value}
                   onClick={() => changeMode(option.value)}
-                >
-                  {option.label}
-                </button>
+                >{option.label}</button>
               ))}
             </div>
-            <div className="task-buttons">
-              {taskState.status === "paused" && (
-                <button
-                  type="button"
-                  className="control-button"
-                  onClick={() => void sendControl({ type: "RESUME", run_id: taskState.run_id })}
-                >
-                  Resume
-                </button>
-              )}
-              {(taskState.status === "running" || taskState.status === "waiting_user") && (
-                <button
-                  type="button"
-                  className="control-button"
-                  onClick={() => void sendControl({ type: "PAUSE", run_id: taskState.run_id })}
-                >
-                  Pause
-                </button>
-              )}
-              {isActive ? (
-                <button
-                  type="button"
-                  className="control-button"
-                  onClick={() => void sendControl({ type: "STOP", run_id: taskState.run_id })}
-                >
-                  Stop
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="start-button"
-                  onClick={() => void startTask()}
-                  disabled={starting || !goal.trim()}
-                >
-                  {starting ? "Starting…" : "Start"}
-                </button>
-              )}
-            </div>
-          </div>
-          <p className="mode-description" aria-live="polite">
-            {MODE_DESCRIPTIONS[mode]}
-          </p>
-          {(taskState.ui_log.length > 0 || taskState.message) && (
-            <div
-              className="step-log"
-              aria-live={isSafetyStop ? "assertive" : "polite"}
-              data-status={taskState.status}
-              data-tone={panelTone}
+            <button
+              className="send-button"
+              type="submit"
+              disabled={active || starting || !goal.trim()}
+              aria-label="Send goal"
             >
-              {taskState.ui_log.map((entry, index) => (
-                <p key={`${index}-${entry}`} className="step-log__entry">
-                  {entry}
-                </p>
-              ))}
-              {taskState.message && (
-                <div className={isSafetyStop || isAmberWarning ? "step-log__notice" : undefined}>
-                  {(isSafetyStop || isAmberWarning) && (
-                    <span className="step-log__notice-label">
-                      {isSafetyStop ? "Blocked for safety" : "Warning"}
-                    </span>
-                  )}
-                  <p className="step-log__entry">{taskState.message}</p>
-                </div>
-              )}
-                {waitingForUser && !taskState.pending_confirm && (
-                  <div className="reply-block">
-                    {taskState.reason === "question" && (
-                      <textarea
-                        className="reply-input"
-                        aria-label="Your reply"
-                        rows={2}
-                        maxLength={MAX_TEXT_LENGTH}
-                        value={replyText}
-                        onChange={(event) => setReplyText(event.target.value)}
-                        placeholder="Type your reply…"
-                      />
-                    )}
-                    <div className="task-buttons">
-                      {taskState.reason === "question" && (
-                        <button
-                          type="button"
-                          className="control-button"
-                          onClick={() => void sendControl({
-                            type: "USER_REPLY", run_id: taskState.run_id, text: replyText.trim(),
-                          })}
-                          disabled={!replyText.trim()}
-                        >
-                          Reply
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="control-button"
-                        onClick={() => void sendControl({ type: "CONTINUE", run_id: taskState.run_id })}
-                      >
-                        Continue
-                      </button>
-                    </div>
-                  </div>
-                )}
-                {taskState.pending_confirm && (
-                  <div
-                    className="task-buttons"
-                    role="group"
-                    aria-label="Confirm this action"
-                  >
-                    <button
-                      type="button"
-                      className="control-button"
-                      onClick={() => void confirmTarget("approve")}
-                      disabled={confirmingRun === taskState.run_id}
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      className="control-button"
-                      onClick={() => void confirmTarget("reject")}
-                      disabled={confirmingRun === taskState.run_id}
-                    >
-                      Reject
-                    </button>
-                  </div>
-                )}
-              {taskState.last_error && (
-                <p className="step-log__error">{taskState.last_error}</p>
-              )}
-            </div>
-          )}
+              <span>{starting ? "Starting…" : "Send"}</span><span aria-hidden="true">↑</span>
+            </button>
+          </div>
+        </form>
+        <div className="composer-caption">
+          <span>{mode === "guide" ? "You act. I point the way." : "I act. You approve key steps."}</span>
+          <span>Shift + Enter for a new line</span>
         </div>
-
         <ProfileEditor />
-
-        <div className="utility">
-          <div className="utility-rule" aria-hidden="true" />
-          <div className="utility-row">
-            <button
-              type="button"
-              className="ping-button"
-              onClick={() => void pingActiveTab()}
-              disabled={pinging}
-            >
-              {pinging ? "Pinging…" : "Ping active tab"}
-            </button>
-            <span
-              className="ping-result"
-              aria-live="polite"
-              data-result={pingResult ?? undefined}
-            >
-              {pingResult && (
-                <>
-                  <code>{pingResult}</code>
-                  {PING_RESULT_HINTS[pingResult]}
-                </>
-              )}
-            </span>
-          </div>
-          {/* TEMPORARY (Ticket 04): debug page-observer trigger; replaced by the live task loop. */}
-          <div className="utility-row">
-            <button
-              type="button"
-              className="ping-button"
-              onClick={() => void debugReadPage()}
-              disabled={observing}
-              title="Read visible elements and highlight them on the active page"
-            >
-              {observing ? "Reading page…" : "Read page (debug)"}
-            </button>
-            <span
-              className="ping-result"
-              aria-live="polite"
-              data-result={observeOutcome?.result ?? undefined}
-            >
-              {observeOutcome && (
-                <>
-                  <code>
-                    {observeOutcome.result === "connected"
-                      ? `${observeOutcome.count} elements${
-                          observeOutcome.omitted_count > 0
-                            ? ` (${observeOutcome.omitted_count} omitted)`
-                            : ""
-                        }`
-                      : observeOutcome.result}
-                  </code>
-                  {observeOutcome.result !== "connected" &&
-                    OBSERVE_RESULT_HINTS[observeOutcome.result]}
-                </>
-              )}
-            </span>
-          </div>
-        </div>
-      </section>
+      </footer>
     </main>
   );
 }

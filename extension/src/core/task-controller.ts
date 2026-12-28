@@ -16,6 +16,7 @@ import type {
 } from "./messages.ts";
 import { MAX_TEXT_LENGTH } from "./messages.ts";
 import { sameConfirmBinding } from "./confirm.ts";
+import { runtimeProgressEntry, TARGET_CHANGED } from "./task-presentation.ts";
 
 export const CONTENT_SILENCE_MESSAGE = "Close any dialog, then press Continue";
 
@@ -253,7 +254,7 @@ function discardConfirm(state: TaskSessionState, waitForFocus = false): ReduceRe
   const runId = state.run_id + 1;
   const message = waitForFocus
     ? "Confirmation cleared. Waiting for the task tab to become active…"
-    : "The confirmation target changed. Reading the page again.";
+    : TARGET_CHANGED;
   return {
     nextState: {
       ...state,
@@ -664,9 +665,11 @@ function transition(state: TaskSessionState, event: TaskEvent): ReduceResult {
         step: state.step, success: event.success, error: event.error,
         state_changed: event.state_changed, page_hash: null, user_reply: null,
       };
+      const progressEntry = runtimeProgressEntry(state.pending_action.action, event.success, event.error);
       return {
         nextState: {
           ...state, run_id: runId, pending_action: null, pending_result: pending,
+          ui_log: progressEntry ? appendLog(state.ui_log, progressEntry) : state.ui_log,
           approved_profile_origins: event.success && event.grants
             ? [...new Set([...state.approved_profile_origins, ...event.grants])]
             : state.approved_profile_origins,
