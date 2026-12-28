@@ -20,7 +20,7 @@ export interface ProgressItem {
 export function progressItems(log: readonly string[]): ProgressItem[] {
   return log.flatMap((entry, index): ProgressItem[] => {
     if (entry === FIELD_VERIFIED) return [{ key: `${index}`, kind: "verified", title: "Field value verified" }];
-    if (entry === ACTION_FAILED) return [{ key: `${index}`, kind: "failed", title: "Step could not be completed" }];
+    if (entry === ACTION_FAILED) return [{ key: `${index}`, kind: "failed", title: "Step unverified. Check the page before repeating it." }];
     if (entry === TARGET_CHANGED) return [{
       key: `${index}`, kind: "cancelled", title: "Target changed. Approval cleared.",
     }];

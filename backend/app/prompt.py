@@ -6,7 +6,7 @@ import re
 
 from pydantic import ValidationError
 
-from app.models import Action, HistoryEntry, PageState
+from app.models import PROFILE_KEY_RE, Action, HistoryEntry, PageState
 
 MAX_TEXT_LENGTH = 500
 FLAT_ACTION_JSON_SCHEMA: dict[str, Any] = Action.model_json_schema()
@@ -32,9 +32,14 @@ SYSTEM_PROMPT = (
     "- Choose exactly one action from: click, type, select, scroll, ask_user, done, fail.\n"
     "- Per-action requirements: click/type/select need element_id; type/select need value; "
     "scroll needs direction ('up' or 'down'); ask_user/done/fail need message.\n"
+    "- Use `select` ONLY for native `<select>` elements (tag 'select'). "
+    "For custom ARIA dropdowns or listboxes, `click` the trigger and then `click` the option.\n"
     '- For "How do I ...?" tasks, return done once the target form is visible, '
     'with a message saying what the user does next (e.g. for "How do I change my password here?", '
     "stop at the visible change password form and tell the user to complete and submit it themselves).\n"
+    "- Only for a target explicitly marked sensitive or input_type=file, when the next step requires that sensitive field, "
+    "do NOT return `done`; emit `click` on that `element_id` with `value: null` so the extension safely pauses "
+    "for the user to complete it themselves. For an unmarked CAPTCHA, ask_user to complete it on the page.\n"
     "- Never invent element_id values and never target disabled elements for click/type/select.\n"
     "- Use {{profile.key}} placeholders ONLY for keys listed in `profile_keys`, and ONLY in `type` or `select`.\n"
     "- Copy `snapshot_id` verbatim from the current page.\n"
@@ -43,7 +48,6 @@ SYSTEM_PROMPT = (
 )
 
 _PROFILE_TOKEN_RE = re.compile(r"\{\{\s*profile\.([^}]*)\}\}")
-_VALID_PROFILE_KEY_RE = re.compile(r"^[a-zA-Z0-9_]+$")
 _INTERACTIVE_ACTIONS = frozenset({"click", "type", "select"})
 _VALUE_REQUIRED_ACTIONS = frozenset({"type", "select"})
 _MESSAGE_REQUIRED_ACTIONS = frozenset({"ask_user", "done", "fail"})
@@ -78,7 +82,7 @@ def build_prompt(
     parts = [
         f"goal: {goal}",
         f"user_reply: {user_reply if user_reply is not None else 'null'}",
-        f"profile_keys: {json.dumps(profile_keys)}",
+        f"profile_keys: {escape_untrusted_json(profile_keys)}",
         f"history: {escaped_history}",
         f"action_schema: {json.dumps(FLAT_ACTION_JSON_SCHEMA)}",
         f"<untrusted_page>{escaped_page}</untrusted_page>",
@@ -153,7 +157,7 @@ def validate_and_harden_action(
                 f"{{{{profile.x}}}} is not allowed in {action.action}",
             )
         for key in value_keys:
-            if not _VALID_PROFILE_KEY_RE.match(key) or key not in allowed_keys:
+            if not PROFILE_KEY_RE.fullmatch(key) or key not in allowed_keys:
                 raise ActionValidationError(
                     "invalid_placeholder",
                     f"unknown profile placeholder {{{{profile.{key}}}}}",

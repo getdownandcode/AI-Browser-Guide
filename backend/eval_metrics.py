@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID
 
 import psycopg
@@ -56,7 +57,7 @@ def record_eval(payload: dict, database_url: str) -> dict:
         reason = "fixture_assertion_failed"
 
     with psycopg.connect(database_url, row_factory=dict_row) as connection:
-        task = connection.execute("SELECT id FROM tasks WHERE id = %s", (task_id,)).fetchone()
+        task = connection.execute("SELECT id, goal FROM tasks WHERE id = %s", (task_id,)).fetchone()
         steps = connection.execute(
             "SELECT * FROM steps WHERE task_id = %s ORDER BY step, id", (task_id,)
         ).fetchall()
@@ -64,7 +65,7 @@ def record_eval(payload: dict, database_url: str) -> dict:
             passed, reason = False, "task_not_found"
         elif not steps:
             passed, reason = False, "no_steps_recorded"
-        if contains_forbidden(steps, forbidden):
+        if contains_forbidden(steps, forbidden) or (task and contains_forbidden(task["goal"], forbidden)):
             passed, reason = False, "raw_profile_value_in_steps"
 
         models = list(dict.fromkeys(row["model_used"] for row in steps if row["model_used"]))
@@ -93,7 +94,9 @@ def record_eval(payload: dict, database_url: str) -> dict:
 
 
 def main() -> int:
-    load_dotenv()
+    if os.getenv("EVAL_ENV_FILE"):
+        load_dotenv(os.environ["EVAL_ENV_FILE"], override=False)
+    load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
     try:
         result = record_eval(json.load(sys.stdin), os.environ["DATABASE_URL"])
     except Exception:

@@ -60,8 +60,8 @@ class EvalProvider:
         fixture = int(url.path.removesuffix(".html").lstrip("/"))
         if fixture not in PLANS:
             raise ValueError("Unknown fixture")
-        # Inspect the exact in-memory prompt before any provider sees it.
-        if fixture == 2 and contains_forbidden(build_prompt(**request), list(PROFILE.values())):
+        # Inspect the exact in-memory prompt on every fixture before any provider sees it.
+        if contains_forbidden(build_prompt(**request), list(PROFILE.values())):
             raise ValueError("Raw profile value in eval prompt")
         if self.provider:
             if self.remaining <= 0:

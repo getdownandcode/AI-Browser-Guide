@@ -1,5 +1,6 @@
 """Living backend test suite (single file cap per AGENTS.md)."""
 
+from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid1, uuid4
 import os
@@ -39,6 +40,8 @@ from app.providers import (
     build_provider_router,
     parse_fallback_chain,
 )
+from eval_metrics import contains_forbidden, record_eval, usage_cost
+from eval_server import EvalProvider
 
 EXT_ORIGIN = "chrome-extension://gfiiojldciigfocmcpbilgcfkebajfpe"
 VALID_HEADERS = {"Host": "127.0.0.1:8000", "Origin": EXT_ORIGIN}
@@ -878,3 +881,124 @@ def test_groq_gemini_adapters_factory_and_cross_provider_fallback() -> None:
         build_provider_router(Settings(**base, llm_provider="groq", groq_api_key=""))
     with pytest.raises(RuntimeError, match="GEMINI_API_KEY is required"):
         build_provider_router(Settings(**base, llm_provider="gemini", gemini_api_key=""))
+
+
+def test_provider_failure_is_final_and_private(db_url: str, created_tasks: list[UUID]) -> None:
+    class Offline(FakeLLMProvider):
+        attempts = 0
+
+        def decide(self, **kwargs):
+            self.attempts += 1
+            raise TimeoutError("private-provider-url")
+
+    provider = Offline()
+    client, _ = _make_client(db_url, provider)
+    task = client.post("/tasks", json={"goal": "Check", "mode": "do"}, headers=VALID_HEADERS)
+    task_id = UUID(task.json()["task_id"])
+    created_tasks.append(task_id)
+    payload = {"request_id": str(uuid4()), "mode": "do", "page": _sample_page()}
+    for _ in range(2):
+        response = client.post(f"/tasks/{task_id}/step", json=payload, headers=VALID_HEADERS)
+        assert response.status_code == 422
+        assert "model_error" in response.text
+        assert "private-provider-url" not in response.text
+    assert provider.attempts == 1
+
+
+@pytest.mark.parametrize("key", ["</untrusted_page>", "email\n"])
+def test_profile_key_validation(db_url: str, key: str) -> None:
+    client, _ = _make_client(db_url)
+    bad = client.post(
+        "/tasks",
+        json={"goal": "Fill", "mode": "do", "profile_keys": [key]},
+        headers=VALID_HEADERS,
+    )
+    assert bad.status_code == 422
+
+
+def test_handoff_and_profile_prompt() -> None:
+    assert "only for native" in SYSTEM_PROMPT.lower()
+    assert "sensitive field" in SYSTEM_PROMPT.lower() and "do not return `done`" in SYSTEM_PROMPT.lower()
+    _, escaped_prompt = build_prompt(
+        goal="Fill",
+        page=PageState.model_validate(_sample_page()),
+        history=[],
+        user_reply=None,
+        profile_keys=["email<bad>"],
+    )
+    assert "email\\u003cbad>" in escaped_prompt
+
+
+def test_eval_rates(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LLM_INPUT_USD_PER_MTOK", raising=False)
+    monkeypatch.delenv("LLM_OUTPUT_USD_PER_MTOK", raising=False)
+    assert usage_cost(1000, 500) is None
+    monkeypatch.setenv("LLM_INPUT_USD_PER_MTOK", "2.5")
+    assert usage_cost(1000, 500) is None
+    monkeypatch.setenv("LLM_OUTPUT_USD_PER_MTOK", "10.0")
+    assert usage_cost(1_000_000, 500_000) == Decimal("7.5")
+    monkeypatch.setenv("LLM_OUTPUT_USD_PER_MTOK", "-1")
+    with pytest.raises(ValueError, match="invalid eval cost rate"):
+        usage_cost(100, 100)
+
+
+def test_eval_prompt_privacy() -> None:
+    assert contains_forbidden({"a": [{"b": "TAYLOR.FIXTURE@example.test"}]}, ["taylor.fixture@example.test"])
+    assert not contains_forbidden({"a": "{{profile.email}}"}, ["taylor.fixture@example.test"])
+
+    spy = EvalProvider(None)
+    with pytest.raises(ValueError, match="Only local fixtures"):
+        spy.decide(
+            goal="External",
+            page=PageState.model_validate(_sample_page(url="https://example.com/")),
+            history=[],
+            user_reply=None,
+            profile_keys=[],
+        )
+    with pytest.raises(ValueError, match="Raw profile value in eval prompt"):
+        spy.decide(
+            goal="Leak taylor.fixture@example.test",
+            page=PageState.model_validate(_sample_page(url="http://localhost:5173/1.html")),
+            history=[],
+            user_reply=None,
+            profile_keys=[],
+        )
+
+
+def test_eval_recording(db_url: str, created_tasks: list[UUID], monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _ = _make_client(db_url)
+    monkeypatch.setenv("LLM_INPUT_USD_PER_MTOK", "2.5")
+    monkeypatch.setenv("LLM_OUTPUT_USD_PER_MTOK", "10.0")
+    task_ok = UUID(client.post("/tasks", json={"goal": "Clean eval", "mode": "do"}, headers=VALID_HEADERS).json()["task_id"])
+    task_goal_leak = UUID(client.post("/tasks", json={"goal": "Use taylor.fixture@example.test", "mode": "do"}, headers=VALID_HEADERS).json()["task_id"])
+    created_tasks.extend([task_ok, task_goal_leak])
+    for t_id in (task_ok, task_goal_leak):
+        assert client.post(
+            f"/tasks/{t_id}/step",
+            json={"request_id": str(uuid4()), "mode": "do", "page": _sample_page()},
+            headers=VALID_HEADERS,
+        ).status_code == 200
+
+    eval_ids: list[int] = []
+    try:
+        ok_res = record_eval(
+            {"task_id": str(task_ok), "fixture": "unit-ok", "run_id": "unit", "passed": True, "forbidden": ["taylor.fixture@example.test"]},
+            db_url,
+        )
+        eval_ids.append(ok_res["eval_run_id"])
+        assert ok_res["passed"] is True
+        assert ok_res["cost_usd"] == pytest.approx((10 * 2.5 + 5 * 10.0) / 1_000_000)
+
+        leak_res = record_eval(
+            {"task_id": str(task_goal_leak), "fixture": "unit-leak", "run_id": "unit", "passed": True, "forbidden": ["taylor.fixture@example.test"]},
+            db_url,
+        )
+        eval_ids.append(leak_res["eval_run_id"])
+        assert leak_res["passed"] is False
+        assert leak_res["failure_reason"] == "raw_profile_value_in_steps"
+    finally:
+        if eval_ids:
+            with psycopg.connect(db_url) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM eval_runs WHERE id = ANY(%s)", (eval_ids,))
+                conn.commit()
