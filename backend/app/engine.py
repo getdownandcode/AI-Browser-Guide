@@ -254,6 +254,14 @@ class AgentEngine:
                     total_output_tokens,
                 )
                 raise
+            except Exception:
+                # A failed provider call must not leave this request permanently in flight.
+                # SDK exceptions can contain credential-bearing URLs.
+                self._record_step_error(
+                    request.request_id, task_id, "model_error", last_model_used,
+                    total_latency_ms, total_input_tokens, total_output_tokens,
+                )
+                raise ModelOutputError("model_error: provider request failed") from None
             last_model_used = usage.model_used
             total_latency_ms += usage.latency_ms
             total_input_tokens += usage.input_tokens
@@ -286,7 +294,7 @@ class AgentEngine:
             None,
         )
         target_label = target.label if target is not None else None
-        is_sensitive_target = target is not None and target.sensitive is not None
+        is_sensitive_target = target is not None and (target.sensitive is not None or target.input_type == "file")
         value_used = None if is_sensitive_target else validated_action.value
 
         with psycopg.connect(self._database_url) as conn:

@@ -1,9 +1,12 @@
 """Pydantic v2 API and domain contracts matching docs/architecture.md."""
 
+import re
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+PROFILE_KEY_RE = re.compile(r"[a-zA-Z0-9_]+")
 
 Mode = Literal["guide", "do"]
 ActionType = Literal["click", "type", "select", "scroll", "ask_user", "done", "fail"]
@@ -125,6 +128,14 @@ class CreateTaskRequest(BaseModel):
         if not value.strip():
             raise ValueError("goal must not be blank")
         return value
+
+    @field_validator("profile_keys")
+    @classmethod
+    def _validate_profile_keys(cls, keys: list[str]) -> list[str]:
+        for key in keys:
+            if not PROFILE_KEY_RE.fullmatch(key):
+                raise ValueError("profile_keys entries must be alphanumeric or underscore")
+        return keys
 
 
 class CreateTaskResponse(BaseModel):

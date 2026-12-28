@@ -2969,6 +2969,17 @@ test("progress accepts fixed runtime field checks and never click or model succe
   assert.deepEqual(progressItems([FIELD_VERIFIED, "Confirmation rejected", ACTION_FAILED]).map((item) => item.kind), ["verified", "cancelled", "failed"]);
 });
 
+test("Guide supplies a private fallback instruction when no explanation was provided", () => {
+  const state: TaskSessionState = { ...INITIAL_TASK_SESSION, status: "running", run_id: 1 };
+  const result = reduceTask(state, {
+    type: "GUIDE_STEP", run_id: 1, step: 1, message: null, amber_warning: false,
+    action: { snapshot_id: "s", action: "type", element_id: 1, value: "private" },
+    log_entry: "Step 1: type",
+  });
+  assert.equal(result.nextState.message, "Fill in the highlighted field.");
+  assert.match(progressItems([ACTION_FAILED])[0].title, /unverified/);
+});
+
 test("model done stays unverified and failure help exposes no diagnostic payload", () => {
   const state = { status: "done" as const, reason: null, pause_reason: null, pending_confirm: null, last_error: null };
   assert.equal(taskPresentation(state).kind, "review");

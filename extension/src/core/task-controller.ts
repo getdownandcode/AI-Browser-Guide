@@ -250,6 +250,15 @@ function beginAction(state: TaskSessionState, action: Action, binding?: ConfirmB
   };
 }
 
+function guideInstruction(action: Action): string {
+  switch (action.action) {
+    case "type": return "Fill in the highlighted field.";
+    case "select": return "Choose an option in the highlighted list.";
+    case "scroll": return action.direction === "up" ? "Scroll up." : "Scroll down.";
+    default: return "Click the highlighted control.";
+  }
+}
+
 function discardConfirm(state: TaskSessionState, waitForFocus = false): ReduceResult {
   const runId = state.run_id + 1;
   const message = waitForFocus
@@ -405,7 +414,7 @@ function transition(state: TaskSessionState, event: TaskEvent): ReduceResult {
           pause_reason: null,
           amber_warning: event.amber_warning,
           step: event.step,
-          message: event.message,
+          message: event.message?.trim() || guideInstruction(event.action),
           pending_action: event.action,
           pending_confirm: null,
           pending_page_hash: event.page_hash ?? null,
