@@ -1,7 +1,9 @@
 # Product spec
 
 ## What
-Type a task in the Chrome side panel. A second cursor shows each step (**Guide**) or performs it (**Do**).
+Type a question or a task in the side panel and press Enter. Shift+Enter inserts a line break. The panel uses the original Meadow Rise painting and local Season Mix font stack. There is no mode picker.
+
+Questions use visible page context and return plain text. Requests for help can point to the next step. Only direct action requests such as “Fill this form” opt into automatic execution. The extension makes that decision locally on each new prompt. Neither a page nor a model response can opt the user in. Ambiguous phrasing falls back to assistance. Guide and Do remain internal execution modes. Approval and private-field handoffs still apply. Optional saved form details are managed through Chrome’s extension options.
 
 ## Examples
 - Fill this application form with my details

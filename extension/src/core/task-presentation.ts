@@ -55,7 +55,7 @@ const FAILURE_HELP: Record<string, string> = {
 
 export function taskPresentation(state: PresentationState) {
   switch (state.status) {
-    case "idle": return { kind: "ready", title: "Ready when you are", detail: "Open a page, then tell the guide what you want to do." };
+    case "idle": return { kind: "ready", title: "", detail: "" };
     case "running": return { kind: "working", title: "Working on your task", detail: "Reading the page and checking the next step." };
     case "waiting_user": return {
       kind: "waiting", title: state.pending_confirm ? "Your approval is needed" : state.reason === "safety" ? "Your input is needed" : "Waiting for you",
