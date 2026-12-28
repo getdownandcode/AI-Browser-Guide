@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { ProfileEditor } from "./ProfileEditor";
-import type { ConfirmDecision, Mode, PanelToWorkerMessage, WorkerToPanelMessage } from "../core/messages";
+import { MeadowRiseBackdrop } from "../components/ui/meadow-rise-backdrop";
+import { promptIntent } from "../core/intent";
+import type { ConfirmDecision, PanelToWorkerMessage, WorkerToPanelMessage } from "../core/messages";
 import { MAX_TEXT_LENGTH, isTrustedExtensionSender, validateMessage } from "../core/messages";
 import { progressItems, shouldSendOnEnter, taskPresentation } from "../core/task-presentation";
 
@@ -10,9 +11,6 @@ const INITIAL_TASK: TaskSnapshot = {
   pause_reason: null, amber_warning: false, message: null,
   pending_confirm: null, ui_log: [], last_error: null,
 };
-const MODES: ReadonlyArray<{ value: Mode; label: string }> = [
-  { value: "guide", label: "Guide" }, { value: "do", label: "Do" },
-];
 
 async function sendTaskCommand(request: PanelToWorkerMessage): Promise<TaskSnapshot | null> {
   try {
@@ -25,21 +23,17 @@ async function sendTaskCommand(request: PanelToWorkerMessage): Promise<TaskSnaps
   }
 }
 
-function CursorMark() {
-  return <svg viewBox="0 0 28 28" fill="none" aria-hidden="true"><path d="m6 4 17 11-9 2-4 8L6 4Z" fill="currentColor" /><path d="m14 17 6 7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>;
-}
-
 export function App() {
   const [goal, setGoal] = useState("");
-  const [currentGoal, setCurrentGoal] = useState("");
-  const [mode, setMode] = useState<Mode>("guide");
+  const [session, setSession] = useState<{ goal: string; run: number; readOnly: boolean }>();
+  const sky = useRef<HTMLDivElement>(null);
   const [task, setTask] = useState<TaskSnapshot>(INITIAL_TASK);
   const [starting, setStarting] = useState(false);
   const [confirmingRun, setConfirmingRun] = useState<number | null>(null);
   const [replyText, setReplyText] = useState("");
   const [notice, setNotice] = useState("");
   const [checkingResult, setCheckingResult] = useState(false);
-  const goalRef = useRef<HTMLTextAreaElement>(null);
+
   const endRef = useRef<HTMLDivElement>(null);
 
   const applyStateUpdate = (msg: TaskSnapshot) => {
@@ -67,17 +61,16 @@ export function App() {
     return () => chrome.runtime.onMessage.removeListener(onMessage);
   }, []);
 
-  // Restore the user's goal and mode without copying profile values into history.
+  // Restore the user's goal without copying profile values into history.
   useEffect(() => {
     let live = true;
     const restore = (state: unknown) => {
       if (!live || !state || typeof state !== "object") return;
-      const activeState = "status" in state &&
-        ["running", "waiting_user", "paused"].includes(String(state.status));
-      if (activeState && "mode" in state && (state.mode === "guide" || state.mode === "do")) {
-        setMode(state.mode);
+      if ("goal" in state && typeof state.goal === "string" &&
+          "run_id" in state && typeof state.run_id === "number" && "mode" in state) {
+        const snapshot = { goal: state.goal, run: state.run_id, readOnly: state.mode === "guide" };
+        setSession(previous => previous && previous.run > snapshot.run ? previous : snapshot);
       }
-      if ("goal" in state && typeof state.goal === "string") setCurrentGoal(state.goal);
     };
     const changed = (changes: Record<string, chrome.storage.StorageChange>) => restore(changes.task_session_state?.newValue);
     chrome.storage.session.onChanged.addListener(changed);
@@ -102,9 +95,11 @@ export function App() {
     if (!trimmed || active || starting) return;
     setStarting(true);
     setCheckingResult(false);
-    const response = await sendTaskCommand({ type: "START_TASK", run_id: task.run_id, goal: trimmed, mode });
+    const response = await sendTaskCommand({
+      type: "START_TASK", run_id: task.run_id, goal: trimmed,
+      mode: promptIntent(trimmed) === "do" ? "do" : "guide",
+    });
     if (response) {
-      setCurrentGoal(trimmed);
       setGoal("");
       applyStateUpdate(response);
     } else {
@@ -119,11 +114,6 @@ export function App() {
     setConfirmingRun(runId);
     try { await control({ type: "CONFIRM", run_id: runId, decision }); }
     finally { setConfirmingRun((running) => running === runId ? null : running); }
-  }
-
-  function changeMode(nextMode: Mode) {
-    setMode(nextMode);
-    if (active) void control({ type: "SET_MODE", run_id: task.run_id, mode: nextMode });
   }
 
   async function checkResult() {
@@ -142,13 +132,17 @@ export function App() {
     }
   }
 
+  const answer = task.status === "done" && session?.run === task.run_id &&
+    session.readOnly && task.message;
+
   return (
-    <main className="panel" data-mode={mode}>
+    <main className="panel" data-conversation={hasConversation}>
+      <div ref={sky} className="sky" />
+      <MeadowRiseBackdrop horizonRef={sky} />
       <header className="panel-header">
-        <div className="brand">
-          <span className="brand-mark"><CursorMark /></span>
-          <span>Browser Guide</span>
-        </div>
+        <svg className="mark" viewBox="0 0 40 40" aria-label="AI Browser Guide" role="img">
+          <path fill="currentColor" d="M19 2Q20 18 36 19Q20 20 19 36Q18 20 2 19Q18 18 19 2M32 1Q32 7 39 8Q32 9 32 15Q31 9 25 8Q31 7 32 1"/>
+        </svg>
         {active && (
           <div className="task-controls">
             <button
@@ -171,34 +165,11 @@ export function App() {
       </header>
 
       <div className="conversation" aria-label="Task conversation">
-        {!hasConversation && (
-          <section className="welcome">
-            <span className="welcome-cursor"><CursorMark /></span>
-            <h1>A little help<br />on this page.</h1>
-            <p>Tell me what you want to do.<br />We’ll take it one step at a time.</p>
-            <div className="example-prompts" aria-label="Example goals">
-              {[
-                "Help me fill this form",
-                "Find a ticket for my trip",
-                "How do I change my settings?",
-              ].map((example) => (
-                <button
-                  type="button"
-                  key={example}
-                  onClick={() => { setGoal(example); goalRef.current?.focus(); }}
-                >
-                  {example}<span aria-hidden="true">↗</span>
-                </button>
-              ))}
-            </div>
-          </section>
-        )}
         {hasConversation && (
           <>
-            {currentGoal && (
+            {session?.goal && (
               <div className="user-message">
-                <span className="message-author">Your goal</span>
-                <p>{currentGoal}</p>
+                <p>{session.goal}</p>
               </div>
             )}
             {progress.length > 0 && (
@@ -218,6 +189,7 @@ export function App() {
                 Field checks only confirm what appeared in the field.
               </p>
             )}
+            {answer ? <p className="answer">{answer}</p> : (
             <section
               className="task-card"
               data-kind={presentation.kind}
@@ -314,36 +286,32 @@ export function App() {
                   )}
                 </>
               )}
-            </section>
+            </section>)}
             <div ref={endRef} />
           </>
         )}
       </div>
 
       <footer className="composer-zone">
-        <p className="current-status" role="status" aria-live="polite" aria-atomic="true">
-          <span
-            className={`status-dot ${active && task.status === "running" ? "is-working" : ""}`}
-            aria-hidden="true"
-          />
-          {notice || (starting ? "Starting your task…" : presentation.title)}
+        <p role="status" className={notice ? "notice" : "sr-only"}>
+          {notice || (starting ? "Starting…" : answer ? "Answer available" : hasConversation ? presentation.title : "")}
         </p>
+        {!active && (
         <form className="goal-composer" onSubmit={(event) => {
           event.preventDefault();
           void startTask();
         }}>
           <label htmlFor="goal" className="sr-only">What would you like to do?</label>
           <textarea
-            ref={goalRef}
+            autoFocus
             id="goal"
             className="goal-input"
             rows={3}
             maxLength={MAX_TEXT_LENGTH}
             value={goal}
-            disabled={active || starting}
+            disabled={starting}
             onChange={(event) => setGoal(event.target.value)}
-            placeholder={active ? "Your task is in progress…" :
-              hasConversation ? "What would you like to do next?" : "What would you like to do?"}
+            placeholder={hasConversation ? "Ask another question or give a task…" : "Ask about this page or give me a task…"}
             onKeyDown={(event) => {
               if (shouldSendOnEnter(event.key, event.shiftKey, event.nativeEvent.isComposing)) {
                 event.preventDefault();
@@ -351,33 +319,12 @@ export function App() {
               }
             }}
           />
-          <div className="composer-toolbar">
-            <div className="segmented" role="group" aria-label="Mode">
-              {MODES.map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  className={mode === option.value ? "segment active" : "segment"}
-                  aria-pressed={mode === option.value}
-                  onClick={() => changeMode(option.value)}
-                >{option.label}</button>
-              ))}
-            </div>
-            <button
-              className="send-button"
-              type="submit"
-              disabled={active || starting || !goal.trim()}
-              aria-label="Send goal"
-            >
-              <span>{starting ? "Starting…" : "Send"}</span><span aria-hidden="true">↑</span>
-            </button>
-          </div>
-        </form>
-        <div className="composer-caption">
-          <span>{mode === "guide" ? "You act. I point the way." : "I act. You approve key steps."}</span>
-          <span>Shift + Enter for a new line</span>
-        </div>
-        <ProfileEditor />
+          <button className="send-button" type="submit" disabled={starting || !goal.trim()} aria-label="Send">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M16 4v7H4m5-5-5 5 5 5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"/>
+            </svg>
+          </button>
+        </form>)}
       </footer>
     </main>
   );

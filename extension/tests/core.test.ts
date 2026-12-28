@@ -1,3 +1,4 @@
+import { promptIntent } from "../src/core/intent.ts";
 import { test } from "node:test";
 import { ACTION_FAILED, FIELD_VERIFIED, TARGET_CHANGED, progressItems, runtimeProgressEntry, shouldSendOnEnter, taskPresentation } from "../src/core/task-presentation.ts";
 import assert from "node:assert/strict";
@@ -3010,4 +3011,18 @@ test("runtime verification is emitted only for current executing field action an
   const stopped = reduceTask(result.nextState, { type: "STOP" }).nextState;
   const fresh = reduceTask(stopped, { type: "START", goal: "new task", mode: "guide", tab_id: 1 }).nextState;
   assert.deepEqual(progressItems(fresh.ui_log), []);
+});
+
+test("each prompt requires its own explicit request before the browser acts", () => {
+  for (const goal of ["Fill this form", "Could you fill in this form?", "Please select Canada",
+    "I need you to enter Pune", "Click Submit booking", "Find a bus to Mysuru"]) {
+    assert.equal(promptIntent(goal), "do", goal);
+  }
+  for (const goal of ["I don't understand this page", "What is this?", "Explain how to click Submit",
+    "Don't fill this form", "Fill this form or explain it", "Can you explain this page?",
+    "Write a summary", "Fill this if it is required", "‘Submit’", "This form is confusing"]) {
+    assert.equal(promptIntent(goal), "answer", goal);
+  }
+  assert.equal(promptIntent("How do I fill this form?"), "guide");
+  assert.equal(promptIntent("Show me how to submit"), "guide");
 });

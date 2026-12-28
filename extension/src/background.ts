@@ -1,3 +1,4 @@
+import { promptIntent } from "./core/intent";
 import type {
   Action,
   ConfirmBinding,
@@ -887,6 +888,15 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
     return;
   }
 
+  // A page question must not become an instruction to operate a control.
+  if (mode === "guide" && promptIntent(currentState.goal ?? "") === "answer") {
+    await dispatch({
+      type: "ASK_USER", run_id: runId, step, log_entry: logEntry, page_hash: pageHash,
+      message: "Which part of the page would you like me to explain?",
+    });
+    return;
+  }
+
   const target = pageState.elements.find((element) => element.id === action.element_id);
   const manual = target?.sensitive != null || target?.input_type === "file";
   const substitution = !manual && (action.action === "type" || action.action === "select") && action.value
@@ -894,7 +904,7 @@ async function handleRequestStepEffect(runId: number, mode: Mode): Promise<void>
   if (!substitution || substitution.value.length > 500) {
     await dispatch({
       type: "ASK_USER", run_id: runId, step, log_entry: logEntry, page_hash: pageHash,
-      message: "A profile value is missing or too long. Update Profile or complete this field, then press Continue.",
+      message: "A profile value is missing or too long. Open the extension options or complete this field, then press Continue.",
     });
     return;
   }

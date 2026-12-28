@@ -41,11 +41,11 @@ export function ProfileEditor() {
   }
 
   return (
-    <details className="profile-editor">
-      <summary>Profile</summary>
+    <main className="profile-editor">
+      <h1>Saved form details</h1>
       <p className="profile-editor__note">
-        Saved locally. Use fake data during development and evals on OpenRouter,
-        Groq, and Gemini free tiers. Resume files are never stored.
+        Optional details for filling forms on this device. Leave fields blank to skip them.
+        Use sample data only with free providers. Files are never stored.
       </p>
       <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
         <fieldset disabled={loading || saving} className="profile-editor__fields">
@@ -71,6 +71,6 @@ export function ProfileEditor() {
         </fieldset>
       </form>
       <p className="profile-editor__note" role="status">{message}</p>
-    </details>
+    </main>
   );
 }

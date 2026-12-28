@@ -26,6 +26,7 @@ await build({
   logLevel: "info",
 });
 
+copyFileSync(resolve(root, "src/sidepanel/sidepanel.html"), resolve(outdir, "options.html"));
 copyFileSync(resolve(root, "src/manifest.json"), resolve(outdir, "manifest.json"));
 copyFileSync(
   resolve(root, "src/sidepanel/sidepanel.html"),

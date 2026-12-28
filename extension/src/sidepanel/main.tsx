@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { ProfileEditor } from "./ProfileEditor";
 import { App } from "./App";
 
 const container = document.getElementById("root");
@@ -9,6 +10,6 @@ if (!container) {
 
 createRoot(container).render(
   <StrictMode>
-    <App />
+    {location.pathname === "/options.html" ? <ProfileEditor /> : <App />}
   </StrictMode>,
 );
